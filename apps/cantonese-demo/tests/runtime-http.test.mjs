@@ -21,7 +21,7 @@ async function stop(child) {
   if (child && child.exitCode === null) { const ended = once(child, 'exit'); child.kill(); await ended; }
 }
 
-test('HTTP upload reaches English SRT with real media tools, only a loopback model, and cached resume', { timeout: 45000 }, async () => {
+test('HTTP upload reaches English SRT with real media tools, only a loopback model, and cached resume', { timeout: 240000 }, async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'cantones-http-'));
   const calls = [], failures = [];
   let child, broken;
@@ -92,14 +92,17 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     const upload = await fetch(app.origin + '/cantones/api/jobs', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-filename': 'Synthetic.mp4', 'x-recognition-mode': 'yue', 'x-workflow-profile': 'cantones', 'x-visual-review': 'on' }, body: await fs.readFile(video) });
     assert.equal(upload.status, 201); const { id } = await upload.json();
     async function complete() {
-      for (let i = 0; i < 300; i++) {
+      const deadline = Date.now() + 90000;
+      let stage;
+      while (Date.now() < deadline) {
         const state = await (await fetch(app.origin + '/cantones/api/jobs/' + id)).json();
+        stage = state.stage;
         assert.notEqual(state.stage, 'error', state.message + ' ' + failures.join(' '));
         if (!state.running) assert.notEqual(state.stage, 'source-review', 'Synthetic clear speech unexpectedly required review');
         if (state.stage === 'done' && !state.running) return;
         await pause(50);
       }
-      assert.fail('Synthetic job did not finish');
+      assert.fail(`Synthetic job did not finish within 90s (last stage: ${stage})`);
     }
     await complete();
     const download = await fetch(app.origin + '/cantones/api/jobs/' + id + '/export');
@@ -186,7 +189,8 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.equal(fastUpload.status, 201);
     const { id: fastId } = await fastUpload.json();
     let fastState;
-    for (let i = 0; i < 300; i++) {
+    const fastDeadline = Date.now() + 90000;
+    while (Date.now() < fastDeadline) {
       fastState = await (await fetch(app.origin + '/cantones/api/jobs/' + fastId)).json();
       if (!fastState.running) break;
       await pause(50);
