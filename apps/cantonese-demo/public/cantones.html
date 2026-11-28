@@ -13,10 +13,12 @@
     <section class="intro"><p class="eyebrow">CANTONESE → ENGLISH</p><h1 data-i18n="title">粵語影片，英文字幕。</h1><p data-i18n="intro">上傳原影片，自動轉寫、核對術語及畫面，產生英文字幕。</p></section>
     <div id="notice" role="status" hidden><p id="notice-text"></p><details id="error-details" hidden><summary data-i18n="details">詳細訊息</summary><p id="error-text"></p></details></div>
     <section id="upload-panel" class="card">
-      <label id="dropzone" tabindex="0" role="button"><input type="file" id="file" accept="video/*,.mkv,.webm,.mov" hidden>
+      <label id="dropzone" tabindex="0" role="button"><input type="file" id="file" accept="video/*,audio/*,.mkv,.webm,.mov,.m4a,.mp3,.wav,.aac,.flac,.ogg" hidden>
         <span class="upload-icon" aria-hidden="true">↑</span><strong id="file-name" data-i18n="upload">拖入原影片</strong><span data-i18n="choose">或按一下選擇檔案</span><small data-i18n="limits">MP4、MOV、MKV、WebM · 不設影片時長或檔案大小上限</small>
       </label>
       <details class="glossary"><summary data-i18n="optional">補充術語</summary><label for="glossary" data-i18n="glossary">專有名稱或固定譯法（選填）</label><textarea id="glossary" maxlength="2000" rows="3" data-placeholder="glossaryHint"></textarea></details>
+      <label class="check"><input type="checkbox" id="visual-review" autocomplete="off"><span data-i18n="visualReview">畫面核對</span></label>
+      <p class="small" id="review-mode-hint" data-i18n="fastHint">快速模式：粵語轉寫、易錯詞修正及英文翻譯。</p>
       <div class="start-row"><span id="service-state" class="subtle" role="status"></span><button id="start" class="primary" disabled data-i18n="start">產生英文字幕</button></div>
       <p class="small" data-i18n="privacy">影片上傳至此服務處理；音軌和必要截圖會傳送至 MiniMax。</p>
     </section>
@@ -26,7 +28,8 @@
     </section>
     <section id="results" hidden>
       <div class="result-heading"><div><h2 id="result-title"></h2><p id="result-intro" class="subtle"></p><p id="stats" class="small"></p></div><button id="download" class="primary" hidden data-i18n="download">下載英文 SRT</button></div>
-      <div id="preview" class="card" hidden><video id="video" controls playsinline preload="metadata"></video><div id="caption" aria-live="off"></div></div>
+      <p id="source-warning-summary" class="warning" hidden></p><div id="source-warning-actions" hidden><button id="review-source-again" type="button" class="secondary" data-i18n="reviewSourceAgain">核對源稿疑點</button> <a id="review-report" data-i18n="downloadReviewReport">下載審閱記錄</a></div>
+      <div id="preview" class="card" hidden><video id="video" controls playsinline preload="metadata"></video><div id="caption" aria-live="off"></div><p id="caption-source-warning" class="warning" hidden></p></div>
       <div id="result-toolbar"><div class="filters" role="group"><button id="filter-pending" aria-pressed="true" data-i18n="questions">只看待確認</button><button id="filter-all" aria-pressed="false" data-i18n="all">全部字幕</button></div><button id="save" class="secondary" disabled data-i18n="save">儲存修改</button></div>
       <p id="no-questions" class="small" hidden data-i18n="noQuestions"></p><div id="rows"></div>
       <div id="source-actions" class="card" hidden><label class="check"><input type="checkbox" id="source-confirmed"><span data-i18n="reviewedLabel"></span></label><button id="confirm-source" class="primary" disabled data-i18n="sourceConfirm">已核對以上疑點，繼續翻譯</button></div>

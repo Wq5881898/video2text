@@ -1,5 +1,6 @@
 import { message, errorKey, serviceStateKey } from './cantones-i18n.mjs';
 import { isSupportedVideoFile } from './media-policy.mjs';
+import { englishDisplayRows } from './english-display.mjs';
 
 const $ = id => document.getElementById(id), API = '/cantones/api';
 const state = { locale: 'zh-Hant', file: null, job: null, project: null, packet: null, busy: false, dirty: false, all: false, ready: false, config: null, timer: null, epoch: 0, stage: '', retryAt: null, notice: null, localMedia: null };
@@ -11,6 +12,7 @@ const clock = seconds => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:$
 function controls() {
   $('start').disabled = !state.ready || !state.file || state.busy;
   $('file').disabled = state.busy;
+  $('visual-review').disabled = state.busy;
   $('history').disabled = state.busy;
   $('save').disabled = state.busy || !state.dirty;
   $('download').disabled = state.busy;
@@ -47,10 +49,17 @@ function localize() {
   $('traditional').setAttribute('aria-pressed', String(state.locale === 'zh-Hant'));
   $('english-ui').setAttribute('aria-pressed', String(state.locale === 'en'));
   $('service-state').textContent = t(serviceStateKey(state.config));
+  showReviewMode();
   if (state.file) { $('file-name').removeAttribute('data-i18n'); $('file-name').textContent = state.file.name; }
   if (state.notice) notice(state.notice.key, state.notice.error);
   if (state.stage) $('stage').textContent = t(state.stage);
   render(); controls();
+}
+function showReviewMode() {
+  const full = $('visual-review').checked;
+  $('review-mode-hint').textContent = t(full ? 'fullHint' : 'fastHint');
+  document.querySelector('[data-i18n="flow3"]').textContent = t(full ? 'flow3' : 'dictionary-checking');
+  document.querySelector('[data-i18n="flow4"]').textContent = t(full ? 'flow4' : 'translating');
 }
 function setLocale(value) {
   state.locale = value;
@@ -64,7 +73,7 @@ function media(src, local = false) {
 }
 function reset() {
   clearTimeout(state.timer); state.epoch++;
-  state.job = null; state.project = null; state.packet = null; state.dirty = false; state.retryAt = null; state.stage = ''; state.all = false;
+  state.job = null; state.project = null; state.previewRows = []; state.packet = null; state.dirty = false; state.retryAt = null; state.stage = ''; state.all = false;state.reviewingSource=false;
   $('results').hidden = true; $('progress-panel').hidden = true; $('resume').hidden = true; $('unknown-box').hidden = true;
   $('source-confirmed').checked = false; $('rows').replaceChildren(); $('caption').textContent = '';
   notice(null);
@@ -72,7 +81,7 @@ function reset() {
 function chooseFile(file) {
   if (!file || state.busy) return;
   if (state.dirty) { notice('unsaved'); return; }
-  if (!isSupportedVideoFile(file)) { notice('invalidFile'); return; }
+  if (!isSupportedVideoFile(file) && !(file.size > 0 && /\.(m4a|mp3|wav|aac|flac|ogg)$/iu.test(file.name))) { notice('invalidFile'); return; }
   reset(); state.file = file;
   $('file-name').removeAttribute('data-i18n'); $('file-name').textContent = file.name;
   // Keep the preview below the upload card as soon as processing begins.
@@ -86,29 +95,41 @@ function rowWarnings(row) {
   return warnings;
 }
 function warningMessage(warning) {
+  if(warning.code==='source-uncertainty')return t('sourceWarning');
   if (/layout|duration/u.test(warning.code)) return t('warningLayout');
   if (/speed/u.test(warning.code)) return t('warningSpeed');
   if (warning.code === 'edited') return t('warningStale');
   return t('warningSemantic');
 }
 function evidence(row, items) {
-  const frames = [...new Set([...(row.frameIds || []), ...items.flatMap(i => i.frameIds || [])])];
-  const changes = [...(row.terminologyChanges || []), ...(row.changes || []), ...(row.englishPatches || []), ...(row.sourceGroundedEnglishRepairs || [])];
+    const changes = [...(row.terminologyChanges || []), ...(row.changes || []), ...(row.focusedEvidenceChanges || []), ...(row.englishPatches || []), ...(row.sourceGroundedEnglishRepairs || [])];
+  const frames = [...new Set([...(row.frameIds || []), ...items.flatMap(i => i.frameIds || []),...changes.flatMap(c=>[...(c.frameIds??[]),...(c.observedViewId?[c.observedViewId]:[])])])];
   return `<details><summary>${t('evidence')}</summary>${items.length ? `<ul>${items.map(i => `<li>${escape(i.text || '')}${i.suggestion ? ` → ${escape(i.suggestion)}` : ''}<br>${escape(i.reason || i.message || '')}</li>`).join('')}</ul>` : ''}
     ${changes.map(c => `<p class="changes">${escape(c.from)} → ${escape(c.to)}<br>${escape(c.reason)}</p>`).join('')}
-    <div class="frame-list">${frames.filter(id => /^f\d{6}$/u.test(id)).map(id => `<a href="${API}/jobs/${state.job}/frame?id=${id}" target="_blank" rel="noopener"><img src="${API}/jobs/${state.job}/frame?id=${id}" alt="${escape(id)}" loading="lazy"></a>`).join('')}</div></details>`;
+    <div class="frame-list">${frames.filter(id => /^f\d{6,12}(?:-left[0-3]|-header)?$/u.test(id)).map(id => `<a href="${API}/jobs/${state.job}/frame?id=${id}" target="_blank" rel="noopener"><img src="${API}/jobs/${state.job}/frame?id=${id}" alt="${escape(id)}" loading="lazy"></a>`).join('')}</div>
+    ${(row.audioRechecks??[]).filter(r=>/^a\d{3}-[a-f0-9]{12}$/u.test(r.id)).map(r=>`<section><strong>${t('audioEvidence')}</strong><p>${t(r.comparison==='agreement'?'audioAgreement':'audioConflict')}</p>${r.recognitions.filter(v=>['normal','slow'].includes(v.variant)).map(v=>`<label>${t(v.variant==='normal'?'audioNormal':'audioSlow')}</label><audio controls preload="none" src="${API}/jobs/${state.job}/audio-evidence?id=${r.id}&variant=${v.variant}"></audio><p>${escape(v.text)}</p>`).join('')}</section>`).join('')}</details>`;
 }
 function render() {
   const project = state.project;
   if (!project) return;
-  const sourceMode = !project.sourceDecision;
+  const sourceMode = !project.sourceDecision||state.reviewingSource;
+  state.previewRows = sourceMode?project.rows.map(r=>({...r,en:''})):project.kind === 'english-draft' ? englishDisplayRows(project) : project.rows;
   const questions = state.packet?.sourceQuestions || [];
   const pendingIds = new Set(sourceMode ? questions.map(q => q.id) : project.rows.filter(r => rowWarnings(r).length).map(r => r.id));
   $('results').hidden = false; $('upload-panel').hidden = true;
   $('result-title').textContent = t(sourceMode ? 'sourceTitle' : 'resultTitle');
-  $('result-intro').textContent = t(sourceMode ? 'sourceIntro' : 'resultIntro');
+  $('result-intro').textContent = t(sourceMode ? 'sourceIntro' : project.visualReview === false ? 'fastResult' : 'resultIntro');
   $('stats').textContent = `${project.rows.length} ${t('count')} · ${pendingIds.size} ${t('pending')}`;
   $('download').hidden = sourceMode || project.kind !== 'english-draft';
+  const sourceIds=new Set((state.packet?.englishWarnings??[]).filter(w=>w.code==='source-uncertainty').map(w=>w.id));
+  $('source-warning-summary').hidden=sourceMode||!sourceIds.size;
+  $('source-warning-summary').textContent=`${sourceIds.size} ${t('sourceWarningSummary')}`;
+  $('source-warning-actions').hidden=sourceMode||project.kind!=='english-draft';
+  $('review-source-again').hidden=!sourceIds.size;
+  $('review-report').href=`${API}/jobs/${state.job}/source-review-report`;
+  $('download').textContent=t(sourceIds.size?'downloadDraft':'download');
+  $('source-confirmed').nextElementSibling.textContent=t('sourceReviewLabel');
+  $('confirm-source').textContent=t('sourceContinue');
   $('source-actions').hidden = !sourceMode;
   $('result-toolbar').hidden = sourceMode;
   $('filter-pending').setAttribute('aria-pressed', String(!state.all));
@@ -121,7 +142,7 @@ function render() {
     const items = sourceMode ? questions.find(q => q.id === row.id)?.issues || [] : rowWarnings(row);
     return `<article class="cue" data-id="${escape(row.id)}"><div class="cue-head"><button type="button" data-seek="${escape(row.id)}" aria-label="${t('seek')}">${clock(row.start)}–${clock(row.end)} ▷</button>${items.length ? `<span class="badge">${t('pendingLabel')}</span>` : ''}<span class="cue-id">${escape(row.id)}</span></div>
       <label for="text-${row.id}">${t(sourceMode ? 'source' : 'english')}</label><textarea id="text-${row.id}" data-field="${sourceMode ? 'yue' : 'en'}" rows="2">${escape(row[sourceMode ? 'yue' : 'en'])}</textarea>
-      ${sourceMode ? `<label for="note-${row.id}">${t('note')}</label><textarea id="note-${row.id}" data-field="note" rows="1">${escape(row.sourceReviewNote || '')}</textarea>` : `<details><summary>${t('sourceDetails')}</summary><p class="source-text">${escape(row.yue)}</p></details>${items.map(w => `<p class="warning">${escape(warningMessage(w))}</p>`).join('')}`}
+      ${sourceMode ? `<label for="resolution-${row.id}">${t('sourceResolution')}</label><select id="resolution-${row.id}" data-field="resolution"><option value="unresolved" ${(row.pendingResolution??'unresolved')==='unresolved'?'selected':''}>${t('resolutionUnresolved')}</option><option value="confirmed" ${row.pendingResolution==='confirmed'?'selected':''}>${t('resolutionConfirmed')}</option></select><label for="note-${row.id}">${t('unresolvedNote')}</label><textarea id="note-${row.id}" data-field="note" rows="1">${escape(row.sourceReviewNote || '')}</textarea>` : `<details><summary>${t('sourceDetails')}</summary><p class="source-text">${escape(row.yue)}</p></details>${items.map(w => `<p class="warning">${escape(warningMessage(w))}</p>`).join('')}`}
       ${evidence(row, items)}</article>`;
   }).join('');
   controls();
@@ -134,6 +155,7 @@ async function refreshHistory() {
 async function loadResult() {
   const packet = await api(`/jobs/${state.job}/result`);
   state.packet = packet; state.project = packet.review || packet.original; state.dirty = false;
+  state.reviewingSource=false;
   render();
 }
 async function poll(epoch = state.epoch) {
@@ -172,6 +194,7 @@ function upload(file) {
     xhr.setRequestHeader('content-type', 'application/octet-stream'); xhr.setRequestHeader('x-filename', encodeURIComponent(file.name));
     xhr.setRequestHeader('x-workflow-profile', 'cantones'); xhr.setRequestHeader('x-recognition-mode', 'yue');
     xhr.setRequestHeader('x-glossary', btoa(String.fromCharCode(...new TextEncoder().encode($('glossary').value))));
+    xhr.setRequestHeader('x-visual-review', $('visual-review').checked ? 'on' : 'off');
     xhr.upload.onprogress = e => { if (e.lengthComputable) { $('percent').textContent = `${Math.round(e.loaded / e.total * 100)}%`; $('progress').value = e.loaded / e.total * 100; } };
     xhr.onload = () => {
       let body; try { body = JSON.parse(xhr.responseText); } catch { reject(Error('Invalid upload response')); return; }
@@ -193,6 +216,7 @@ $('dropzone').onkeydown = e => { if (e.target === $('dropzone') && ['Enter', ' '
 for (const name of ['dragover', 'dragenter']) $('dropzone').addEventListener(name, e => { e.preventDefault(); if (!state.busy) $('dropzone').classList.add('drag'); });
 for (const name of ['drop', 'dragleave']) $('dropzone').addEventListener(name, e => { e.preventDefault(); $('dropzone').classList.remove('drag'); });
 $('dropzone').addEventListener('drop', e => chooseFile(e.dataTransfer.files[0]));
+$('visual-review').addEventListener('change', showReviewMode);
 $('start').onclick = async () => {
   if (!state.file || state.busy) return;
   reset(); busy(true); $('progress-panel').hidden = false; $('stage').textContent = t('preflight'); state.stage = 'preflight';
@@ -217,7 +241,9 @@ $('rows').addEventListener('input', e => {
   const row = state.project?.rows.find(r => r.id === e.target.closest('[data-id]')?.dataset.id);
   if (!row || !e.target.dataset.field) return;
   if (e.target.dataset.field === 'note') row.sourceReviewNote = e.target.value;
+  else if(e.target.dataset.field==='resolution')row.pendingResolution=e.target.value;
   else row[e.target.dataset.field] = e.target.value;
+  state.previewRows=(!state.project.sourceDecision||state.reviewingSource)?state.project.rows.map(r=>({...r,en:''})):state.project.kind==='english-draft'?englishDisplayRows(state.project):state.project.rows;
   state.dirty = true; $('source-confirmed').checked = false; controls();
 });
 $('rows').addEventListener('click', e => {
@@ -226,20 +252,24 @@ $('rows').addEventListener('click', e => {
   $('video').currentTime = row.start; $('video').play().catch(() => {}); $('preview').scrollIntoView({ behavior: 'smooth', block: 'center' });
 });
 $('video').addEventListener('timeupdate', () => {
-  const time = $('video').currentTime, row = state.project?.rows.find(r => time >= r.start && time < r.end);
+  const time = $('video').currentTime, row = state.previewRows?.find(r => time >= r.start && time < r.end);
   $('caption').textContent = row ? (row.en || row.yue) : '';
+  const ids=row?.sourceRowIds??(row?[row.id]:[]);
+  const pending=(state.packet?.englishWarnings??[]).some(w=>w.code==='source-uncertainty'&&ids.includes(w.id))||(state.packet?.sourceQuestions??[]).some(q=>ids.includes(q.id));
+  $('caption-source-warning').hidden=!pending;$('caption-source-warning').textContent=pending?t('sourceWarning'):'';
 });
 $('source-confirmed').onchange = controls;
 $('unknown').onchange = controls;
 $('confirm-source').onclick = async () => {
   if (!state.job || state.busy || !$('source-confirmed').checked) return;
-  const rows = state.packet.sourceQuestions.map(q => { const row = state.project.rows.find(r => r.id === q.id); return { id: row.id, yue: row.yue, note: row.sourceReviewNote || '' }; });
+  const rows = state.packet.sourceQuestions.map(q => { const row = state.project.rows.find(r => r.id === q.id); return { id: row.id, yue: row.yue, note: row.sourceReviewNote || '',resolution:row.pendingResolution??'unresolved' }; });
   try {
     busy(true);
     await api(`/jobs/${state.job}/confirm-source`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ revision: state.packet.revision, rows }) });
     state.dirty = false; state.project = null; $('results').hidden = true; notice(null); await poll();
   } catch (error) { busy(false); notice(errorKey(error), error); }
 };
+$('review-source-again').onclick=()=>{if(state.busy||state.dirty){if(state.dirty)notice('unsaved');return;}state.reviewingSource=true;$('source-confirmed').checked=false;render();};
 $('save').onclick = async () => { try { busy(true); await saveEnglish(); } catch (error) { notice(errorKey(error), error); } finally { busy(false); } };
 $('download').onclick = async () => {
   if (state.busy) return;

@@ -5,10 +5,13 @@ const pick=r=>({id:r.id,start:r.start,end:r.end,yue:r.yue});
 
 // The approved source is authoritative. Raw ASR, rejected edits and OCR remain
 // in the source review ledger; they must not compete with it during translation.
-export function approvedTranslationInput(sourceRows,targets,{generalTranslationRules={},semanticPreservationPolicy={},sourceWarnings=[],guardedCausality=false}={}){
+export function approvedTranslationInput(sourceRows,targets,{generalTranslationRules={},semanticPreservationPolicy={},sourceWarnings=[],sourceWarningPolicy,guardedCausality=false}={}){
  const ids=new Set(targets.map(r=>r.id));
  if(targets.some(t=>!sourceRows.some(s=>s.id===t.id&&s.yue===t.yue&&s.start===t.start&&s.end===t.end)))throw Error('Targets differ from approved source');
- return {targetRows:targets.map(pick),completeSource:sourceRows.map(pick),sourceAuthority:'Only targetRows/completeSource are the approved transcript. Do not reconstruct it from older audio/OCR candidates.',sourceWarnings:sourceWarnings.filter(w=>ids.has(w.id)).map(w=>({id:w.id,reason:String(w.reason??w.warning??'Source meaning requires review')})),generalTranslationRules,semanticPreservationPolicy,semanticContracts:semanticContracts(targets,{guardedCausality}),referenceIncluded:false};
+ const warning=w=>({id:w.id,reason:String(w.reason??w.warning??'Source meaning requires review'),...(sourceWarningPolicy?{text:String(w.text??''),candidateNotVerified:String(w.candidateNotVerified??''),status:String(w.status??'unconfirmed'),reviewNote:String(w.reviewNote??''),humanConfirmed:false}:{} )});
+ return {targetRows:targets.map(pick),completeSource:sourceRows.map(pick),sourceAuthority:'Only targetRows/completeSource are the approved transcript. Do not reconstruct it from older audio/OCR candidates.',sourceWarnings:sourceWarnings.filter(w=>ids.has(w.id)).map(warning),
+ ...(sourceWarningPolicy?{sourceWarningPolicy,contextSourceWarnings:sourceWarnings.filter(w=>!ids.has(w.id)&&sourceRows.some(r=>r.id===w.id)).map(warning),uncertaintyInstruction:'Approved source wording is not proof that flagged facts were heard correctly. Keep these risks visible; candidates are unverified hypotheses, never correction instructions.'}:{}),
+ generalTranslationRules,semanticPreservationPolicy,semanticContracts:semanticContracts(targets,{guardedCausality}),referenceIncluded:false};
 }
 
 export function semanticContracts(rows,{guardedCausality=false}={}){

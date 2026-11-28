@@ -1,5 +1,5 @@
 {
-  "version": "2026-10-28.1",
+  "version": "2026-11-27.1",
   "purpose": "文字模型审定阶段的常见误识别学习词库；逐次匹配，禁止无语境全局替换。",
   "precisionPolicy": {
     "allowEvidenceBackedPrecision": true,
@@ -34,6 +34,38 @@
         "S&P 五百"
       ],
       "source": "用户确认的重复误识别"
+    },
+    {
+      "id": "sp500-b-variant",
+      "canonical": "S&P 500",
+      "pattern": "(?<![A-Za-z])S\\s*M\\s*B\\s*(?:五百|五八|500|58)(?![A-Za-z0-9]|\\s*(?:公司|企業|企业|股份|Corp|Inc))",
+      "context": "(?:healthcare|板块|板塊|行业|行業|sector|指数|指數|股票).{0,32}(?:对|對|vs\\.?|相比|比).{0,12}S\\s*M\\s*B\\s*(?:五百|五八|500|58)|S\\s*M\\s*B\\s*(?:五百|五八|500|58).{0,3}(?:指数|指數)",
+      "contextScope": "row",
+      "mode": "context",
+      "status": "confirmed",
+      "severity": "critical",
+      "category": "proper_name",
+      "evidencePattern": "S\\s*[&＆]\\s*P\\s*500|(?<![A-Za-z])(?:SPX|SPY)(?![A-Za-z])",
+      "evidenceIdentity": {"canonical":"S&P 500","aliases":["S&P500","S&P 500 Large Cap Index","S&P 500 Large Cap Index INDX","$SPX","SPX","SPY"]},
+      "examples": ["S M B五八","SMB58"],
+      "correctAliases": ["S&P 500","S&P500"],
+      "source": "已確認的反覆近音誤寫；只在明確行業／股票對指數的比較或指數名稱語法中作拼法糾正，排除公司名稱，不改其他SMB代碼。"
+    },
+    {
+      "id": "sp500-spoken-short-form",
+      "canonical": "S&P 500",
+      "pattern": "(?<![A-Za-z])S\\s*M\\s*P(?=\\s*(?:系|係|跌|升))",
+      "context": "跌|升|指数|指數|股市|道指|Nasdaq",
+      "contextScope": "row",
+      "mode": "visual",
+      "status": "confirmed",
+      "severity": "critical",
+      "category": "proper_name",
+      "evidencePattern": "S\\s*[&＆]\\s*P\\s*500|(?<![A-Za-z])(?:SPX|SPY)(?![A-Za-z])",
+      "evidenceIdentity": {"canonical":"S&P 500","aliases":["S&P500","S&P 500 Large Cap Index","S&P 500 Large Cap Index INDX","$SPX","SPX","SPY"]},
+      "examples": ["S M P系跌","SMP升"],
+      "correctAliases": ["S&P 500","S&P500"],
+      "source": "單獨口述的指數簡稱可能缺500；只在圖證識別為SPX/SPY時補全，不僅憑SMP字符猜測。"
     },
     {
       "id": "sp-abbreviation",
@@ -457,6 +489,8 @@
       "context": "板块|板塊|收息|派息|股票|Walmart|XLP|sector",
       "mode": "visual",
       "evidencePattern": "(?:Consumer|Cons)\\s+Staples|\\bXLP\\b",
+        "evidenceIdentity": {"canonical":"Consumer Staples","aliases":["Consumer Staples Select Sector","Consumer Staples Select Sector SPDR Fund","consumer stable","XLP","XLP:SPY","XLP/SPY","XLP,SPY"]},
+        "allowSameVideoSpelling": true,
       "examples": [
         "consumer stable"
       ],
@@ -541,6 +575,20 @@
         "Real Estate",
         "real estate"
       ]
+    },
+    {
+      "id": "magnificent-seven-confirmed",
+      "category": "term",
+      "severity": "critical",
+      "status": "confirmed",
+      "source": "9月24日正式字幕确认：指七只股票时，本句 Max Seven 是 Magnificent Seven 的误听。",
+      "canonical": "Magnificent Seven",
+      "pattern": "\\bMax\\s+Seven\\b(?=\\s*七[只隻]\\s*(?:股票|股份|股))",
+      "context": "七[只隻]\\s*(?:股票|股份|股)",
+      "contextScope": "row",
+      "mode": "context",
+      "examples": ["Max Seven 七只股票"],
+      "correctAliases": ["Magnificent Seven", "Magnificent 7", "Mag Seven", "Mag 7"]
     },
     {
       "category": "term",

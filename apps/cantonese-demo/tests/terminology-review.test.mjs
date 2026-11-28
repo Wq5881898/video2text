@@ -14,6 +14,17 @@ test('index identity normalization covers newly observed spacing without changin
  assert.deepEqual(rows.map(r=>[r.id,r.start,r.end]),fixed.rows.map(r=>[r.id,r.start,r.end]));
 });
 
+test('index aliases require identity evidence or the narrowly confirmed financial comparison grammar',()=>{
+ const rows=[row('a','S M P系跌得好犀利。'),row('b','healthcare對S M B五八。'),row('c','SMB58公司新產品。')];
+ const findings=scanTerminology(rows,lexicon);
+ assert.ok(findings.some(f=>f.rowId==='a'&&f.mode==='visual'&&f.contextMatches));
+ assert.ok(findings.some(f=>f.rowId==='b'&&f.mode==='context'&&f.contextMatches));
+ assert.ok(!findings.some(f=>f.rowId==='c'&&f.contextMatches));
+ assert.deepEqual(applyConfirmedTerminology(rows,lexicon).rows.map(r=>r.yue),[rows[0].yue,'healthcare對S&P 500。',rows[2].yue]);
+ const nonIndex=[row('d','SMB58服務器有58個客戶。'),row('e','SMB58公司的股票。'),row('f','healthcare對SMB58公司的估值。')];
+ assert.deepEqual(applyConfirmedTerminology(nonIndex,lexicon).rows.map(r=>r.yue),nonIndex.map(r=>r.yue));
+});
+
 test('all repeated fixed-term errors are corrected, including two errors in one sentence', () => {
   const source = [row('a', 'Nas一八嘅指数比道指同S M P五八差。'), row('b', 'SMP58指数同S M P五百再创新高。')];
   const result = applyConfirmedTerminology(source, lexicon);

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { runProcess } from '../pipeline.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -46,7 +47,7 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
       const input = JSON.parse(body.messages[0].content[0].text); calls.push(tool);
       let payload;
       if (tool === 'submit_service_check') payload = { ok: true };
-      else if (tool === 'submit_inventory') payload = { frames: input.frames.map(f => ({ frameId: f.frameId, title: '', terms: [], unclear: [] })) };
+      else if (tool === 'submit_inventory') payload = { frames: input.frames.map(f => ({ frameId: f.frameId, title: '', terms: [], unclear: [],hasReadableText:false,sceneType:'other' })) };
       else if (tool === 'submit_review') {
         assert.ok(input.sourceReviewGuidance.some(g=>g.id==='chart-quantity-scale'));
         payload = { rows: input.targetRows.map(r => ({ id: r.id, changes: [], issues: [] })), visualTerms: [] };
@@ -88,7 +89,7 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.deepEqual(app.config.mediaStatus.ffprobe, { ready: true, reason: null });
     const video = path.join(folder, 'source.mp4');
     await runProcess(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:d=2', '-f', 'lavfi', '-i', 'sine=frequency=400:duration=2', '-c:v', 'libx264', '-c:a', 'aac', '-shortest', video]);
-    const upload = await fetch(app.origin + '/cantones/api/jobs', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-filename': 'Synthetic.mp4', 'x-recognition-mode': 'yue', 'x-workflow-profile': 'cantones' }, body: await fs.readFile(video) });
+    const upload = await fetch(app.origin + '/cantones/api/jobs', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-filename': 'Synthetic.mp4', 'x-recognition-mode': 'yue', 'x-workflow-profile': 'cantones', 'x-visual-review': 'on' }, body: await fs.readFile(video) });
     assert.equal(upload.status, 201); const { id } = await upload.json();
     async function complete() {
       for (let i = 0; i < 300; i++) {
@@ -108,9 +109,19 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.equal(asrIntent.timeoutMs, 480000);
     const checkpoint = JSON.parse(await fs.readFile(path.join(app.data, id, 'workflow-checkpoint.json'), 'utf8'));
     assert.equal(checkpoint.media.asrUpload, 'mp3-64k-mono16k-v1');
+    assert.equal(checkpoint.settings.segmentationPolicy, 'semantic-boundaries-v1');
+    assert.equal(checkpoint.settings.evidenceReviewPolicy,'typed-evidence-review-v1');
+    assert.equal(checkpoint.settings.focusedEvidencePolicy,'focused-source-evidence-v4-context-choices');
+    assert.equal(checkpoint.settings.sourceReviewMetadataPolicy,'legacy-strict-v1');
+    assert.equal(checkpoint.settings.audioReviewPolicy,'bounded-source-audio-v4-visual-fallback24');
+    assert.equal(checkpoint.audioReview.results.length,0);
+    const packet = await (await fetch(app.origin + '/cantones/api/jobs/' + id + '/result')).json();
+    assert.equal(packet.review.englishDisplayPolicy, 'source-boundaries-v1');
+    assert.equal(packet.review.sourceWarningPolicy,'source-uncertainty-v1');
     const sourceRules=JSON.parse(await fs.readFile(path.join(app.data,id,'lexicon-snapshot.json'),'utf8'));
     const translationRules=JSON.parse(await fs.readFile(path.join(app.data,id,'cantones-rules-snapshot.json'),'utf8'));
-    assert.equal(sourceRules.version,'2026-10-28.1.general');
+    assert.equal(translationRules.paragraphGuardPolicy,undefined,'Candidate paragraph guard must not become the web default');
+    assert.equal(sourceRules.version,'2026-11-27.1.general');
     assert.ok(sourceRules.reviewGuidance.some(g=>g.id==='chart-quantity-scale'));
     assert.equal(translationRules.rules.version,'2026-10-28.general.2');
     const before = calls.length;
@@ -127,6 +138,8 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.equal(app.config.maxBytes, null); assert.equal(app.config.maxMinutes, null);
     const mediaPolicy = await fetch(app.origin + '/cantones/media-policy.mjs');
     assert.equal(mediaPolicy.status, 200); await mediaPolicy.text();
+    const displayModule = await fetch(app.origin + '/cantones/english-display.mjs');
+    assert.equal(displayModule.status, 200); assert.match(await displayModule.text(), /export function englishDisplayRows/);
     // A large declared original must enter streaming upload instead of being
     // rejected at 512 MB. Send one byte, prove the worker reserved that upload,
     // then abort: no giant allocation, full disk write or provider call.
@@ -142,6 +155,62 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
       assert.equal(reserved.status, 400); assert.match((await reserved.json()).error, /已有任务正在运行/);
       assert.equal(calls.length, before);
     } finally { large.destroy(); }
+    // A later source concern must stay visible on an existing completed job,
+    // in the report and export header, without contaminating SRT spoken text.
+    const reviewFile=path.join(app.data,id,'review.json');
+    const withIssue=JSON.parse(await fs.readFile(reviewFile,'utf8'));
+    withIssue.rows[0].sourceIssues=[{text:'市場',suggestion:'unverified candidate',reason:'Synthetic source ambiguity for review',frameIds:[]}];
+    await fs.writeFile(reviewFile,JSON.stringify(withIssue));
+    const pending=await (await fetch(app.origin+'/cantones/api/jobs/'+id+'/result')).json();
+    assert.equal(pending.sourceQuestions.length,1);assert.ok(pending.englishWarnings.some(w=>w.code==='source-uncertainty'));
+    const flagged=await fetch(app.origin+'/cantones/api/jobs/'+id+'/export');assert.equal(flagged.headers.get('x-subtitle-source-review-count'),'1');
+    const flaggedText=await flagged.text();assert.equal(flaggedText,srt);assert.ok(!flaggedText.includes('Synthetic source ambiguity'));
+    const reportResponse=await fetch(app.origin+'/cantones/api/jobs/'+id+'/source-review-report');assert.equal(reportResponse.status,200);
+    const report=await reportResponse.json();assert.equal(report.manifest.sourceUncertainty.warnings.length,1);
+    assert.equal(report.manifest.sourceUncertainty.warningStateChangedSinceTranslation,true);
+    const sourceReview=await fetch(app.origin+'/cantones/api/jobs/'+id+'/confirm-source',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({revision:pending.revision,
+      rows:[{id:withIssue.rows[0].id,yue:withIssue.rows[0].yue,resolution:'confirmed',note:'Checked original audio and same-time frame'}]})});
+    assert.equal(sourceReview.status,200);assert.equal(calls.length,before,'Unchanged source confirmation must not call model preflight or translation');
+    const clear=await (await fetch(app.origin+'/cantones/api/jobs/'+id+'/result')).json();assert.equal(clear.sourceQuestions.length,0);
+    const unchanged=await fetch(app.origin+'/cantones/api/jobs/'+id+'/export');assert.equal(unchanged.headers.get('x-subtitle-source-review-count'),'0');assert.equal(await unchanged.text(),srt);
+    const evidenceId='a001-0123456789ab',clipName=`audio-evidence-${evidenceId}-normal.mp3`,clipBytes=await fs.readFile(path.join(folder,'received.mp3'));
+    await fs.writeFile(path.join(app.data,id,clipName),clipBytes);
+    const storedJob=JSON.parse(await fs.readFile(path.join(app.data,id,'job.json'),'utf8'));
+    await fs.writeFile(path.join(app.data,id,'targeted-audio-review.json'),JSON.stringify({sourceVideoSha256:storedJob.sourceHash,results:[{id:evidenceId,recognitions:[{variant:'normal',file:clipName,audioSha256:createHash('sha256').update(clipBytes).digest('hex')}]}]}));
+    const clip=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=${evidenceId}&variant=normal`);
+    assert.equal(clip.status,200);assert.ok(Buffer.from(await clip.arrayBuffer()).equals(clipBytes));
+    const fastBefore = calls.length;
+    const fastUpload = await fetch(app.origin + '/cantones/api/jobs', { method: 'POST', headers: {
+      'content-type': 'application/octet-stream', 'x-filename': 'Fast.mp4', 'x-workflow-profile': 'cantones',
+    }, body: await fs.readFile(video) });
+    assert.equal(fastUpload.status, 201);
+    const { id: fastId } = await fastUpload.json();
+    let fastState;
+    for (let i = 0; i < 300; i++) {
+      fastState = await (await fetch(app.origin + '/cantones/api/jobs/' + fastId)).json();
+      if (!fastState.running) break;
+      await pause(50);
+    }
+    assert.equal(fastState.stage, 'done', fastState.message);
+    const fastPacket = await (await fetch(app.origin + '/cantones/api/jobs/' + fastId + '/result')).json();
+    assert.equal(fastPacket.review.visualReview, false);
+    assert.equal(fastPacket.review.sourceDecision.mode, 'dictionary-only');
+    assert.deepEqual(calls.slice(fastBefore), ['asr', 'submit_english']);
+    await assert.rejects(fs.access(path.join(app.data, fastId, 'frames')), { code: 'ENOENT' });
+    const fastSrt = await fetch(app.origin + '/cantones/api/jobs/' + fastId + '/export');
+    assert.equal(fastSrt.status, 200);
+    assert.equal(await fastSrt.text(), srt);
+    await fs.writeFile(path.join(app.data,id,clipName),'changed evidence');
+    const tampered=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=${evidenceId}&variant=normal`);assert.equal(tampered.status,400);
+    const traversal=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=..%2Fsource&variant=normal`);assert.equal(traversal.status,400);
+    const evidenceFrames=await fs.readdir(path.join(app.data,id,'frames')),fullFrame=evidenceFrames.find(f=>/^f\d+\.jpg$/u.test(f));
+    const imageBytes=await fs.readFile(path.join(app.data,id,'frames',fullFrame)),cropId=fullFrame.replace('.jpg','-left0');
+    await fs.writeFile(path.join(app.data,id,'frames',cropId+'.jpg'),imageBytes);
+    await fs.writeFile(path.join(app.data,id,'focused-source-evidence.json'),JSON.stringify({sourceVideoSha256:storedJob.sourceHash,proposals:[{frames:[{id:cropId,sha256:createHash('sha256').update(imageBytes).digest('hex')}]}]}));
+    const cropResponse=await fetch(app.origin+`/cantones/api/jobs/${id}/frame?id=${cropId}`);assert.equal(cropResponse.status,200);assert.ok(Buffer.from(await cropResponse.arrayBuffer()).equals(imageBytes));
+    await fs.writeFile(path.join(app.data,id,'frames',cropId+'.jpg'),'changed crop');
+    assert.equal((await fetch(app.origin+`/cantones/api/jobs/${id}/frame?id=${cropId}`)).status,400);
+    assert.equal((await fetch(app.origin+`/cantones/api/jobs/${id}/frame?id=..%2Fsource`)).status,400);
     const failed = await start({ FFPROBE_PATH: path.join(folder, 'missing-ffprobe') }); broken = failed.proc;
     assert.equal(failed.config.asr, true); assert.equal(failed.config.translation, true);
     assert.equal(failed.config.configured, false); assert.equal(failed.config.mediaStatus.ffprobe.reason, 'not-found');

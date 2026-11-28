@@ -1,5 +1,8 @@
 import { joinRecognitionText } from './minimax-asr.mjs';
 
+export const SOURCE_REVIEW_METADATA_POLICY = 'unreferenced-visual-term-quarantine-v1';
+export const LEGACY_SOURCE_REVIEW_METADATA_POLICY = 'legacy-strict-v1';
+
 export function needsNumericReview(change) {
   return change.category === 'number' || /[\d〇零一二三四五六七八九十百千万億亿兩两廿卅]/u.test(change.from + change.to);
 }
@@ -59,7 +62,7 @@ export function canonicalizeVisualPatches(payload, sourceRows) {
 // Reject individual claims with unattached evidence, without discarding the
 // rest of a complete review. Never guess or remap a model's frame identifier.
 // The strict validator still checks every retained reference and text patch.
-export function quarantineVisualEvidence(payload, sourceRows, frameIds) {
+export function quarantineVisualEvidence(payload, sourceRows, frameIds, { quarantineUnreferencedTerms = false } = {}) {
   const allowed = new Set(frameIds), quarantinedEvidence = [];
   const unknown = ids => Array.isArray(ids) ? ids.filter(id => !allowed.has(id)) : [];
   const rows = payload.rows.map(row => {
@@ -82,6 +85,13 @@ export function quarantineVisualEvidence(payload, sourceRows, frameIds) {
     return { ...row, changes, issues, yue: applyLocalChanges(source.yue, changes) };
   });
   const visualTerms = payload.visualTerms.filter(term => {
+    // Ancillary observations without a source image are not proof. Preserve
+    // them for audit, without inventing a citation or redoing complete rows.
+    // Opt in only for new jobs; legacy checkpoints retain their validator.
+    if (quarantineUnreferencedTerms && typeof term.text === 'string' && term.text.trim() && Array.isArray(term.frameIds) && !term.frameIds.length) {
+      quarantinedEvidence.push({ kind: 'visual-term', original: term, invalidFrameIds: [], reason: 'missing-frame-reference' });
+      return false;
+    }
     const invalid = unknown(term.frameIds);
     if (!invalid.length) return true;
     quarantinedEvidence.push({ kind: 'visual-term', original: term, invalidFrameIds: invalid });

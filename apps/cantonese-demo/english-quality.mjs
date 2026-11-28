@@ -55,7 +55,7 @@ export function sourceQualityFacts(rows, targets=rows) {
     // A spoken decimal is one value even when rendered in words. 個點 is
     // left unit-ambiguous here; only source/visual review can disambiguate it.
     const span=row.yue+' '+(rows[i+1]?.yue??'');
-    if(rateRecoverySource(span))facts.push({type:'rate-driven-sector-recovery',sourceIds:[row.id,rows[i+1].id],sourceQuote:span,requirement:'The real estate sector previously underperformed and is starting to perform well BECAUSE RATES FALL. Do not say the sector has fallen or come down. Falling modifies interest rates, not the sector.'});
+    if(rateRecoverySource(span))facts.push({type:'rate-driven-sector-recovery',sourceIds:[row.id,...(rows[i+1]?[rows[i+1].id]:[])],sourceQuote:span,requirement:'The real estate sector previously underperformed and is starting to perform well BECAUSE RATES FALL. Do not say the sector has fallen or come down. Falling modifies interest rates, not the sector.'});
     for(const m of span.matchAll(/(?<![零〇一二兩两三四五六七八九十百千萬万億亿廿卅\d])([零〇一二兩两三四五六七八九十百千萬万億亿廿卅\d]+(?:[點点.][零〇一二兩两三四五六七八九\d]+)?)[\s，,]*(?:[個个嘅][\s，,]*)?(percent\b|[%％]|[點点](?![零〇一二兩两三四五六七八九十\d]))/giu)) {
       if(m.index>=row.yue.length)continue;
       const value=spokenNumber(m[1]);if(value==null)continue;
@@ -101,9 +101,9 @@ function transfer(from,to) {
   from=normalized(from);to=normalized(to);
   return from && (from.split(' ').length>=3||/\d/u.test(from)) && (' '+to+' ').includes(' '+from+' ');
 }
-export function atomicEnglishReview(rows, review) {
+export function englishReviewPatchGroups(review) {
   const rejected=(review.quarantinedEvidence??[]).filter(r=>r.kind==='patch').map(r=>({...r.original,rejected:true}));
-  const nodes=[...review.patches,...rejected],seen=new Set(),accepted=[],held=[];
+  const nodes=[...review.patches,...rejected],seen=new Set(),groups=[];
   for(let first=0;first<nodes.length;first++) {
     if(seen.has(first))continue;
     const queue=[first],component=[];seen.add(first);
@@ -111,6 +111,13 @@ export function atomicEnglishReview(rows, review) {
       const index=queue[n],p=nodes[index];component.push(p);
       for(let j=0;j<nodes.length;j++)if(!seen.has(j)&&(transfer(p.from,nodes[j].to)||transfer(nodes[j].from,p.to))) {seen.add(j);queue.push(j);}
     }
+    groups.push(component);
+  }
+  return groups;
+}
+export function atomicEnglishReview(rows, review) {
+  const accepted=[],held=[];
+  for(const component of englishReviewPatchGroups(review)) {
     const actual=component.filter(p=>!p.rejected),source=component.map(p=>p.sourceQuote??'').join(' ');
     const changed=actual.filter(p=>!same(numericBag(p.from),numericBag(p.to)));
     // Only relocate an already present, source-supported year atomically.

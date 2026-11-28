@@ -11,7 +11,7 @@ import { LANGS, validateRows } from './public/subtitles.mjs';
 import { loadConfig } from './config.mjs';
 import { inspectMediaTools, publicMediaStatus } from './media-tools.mjs';
 import { prepareSource, translateApproved } from './workflow-v2.mjs';
-import { WORKFLOW_VERSION, mergeReview, assertSourceApproved, remainingKnownTerms } from './workflow-checks.mjs';
+import { WORKFLOW_VERSION, mergeReview, assertSourceApproved, remainingKnownTerms, sourceHash } from './workflow-checks.mjs';
 import { subtitleBundle } from './subtitle-bundle.mjs';
 import { preflight, inspectServices, validatePreflightConfig, assertServiceAvailability } from './preflight.mjs';
 import { providerErrorStatus } from './provider-runtime.mjs';
@@ -100,6 +100,7 @@ const staticFiles = new Map([
   ['/', ['index.html', 'text/html']], ['/app.mjs', ['app.mjs', 'text/javascript']],
   ['/subtitles.mjs', ['subtitles.mjs', 'text/javascript']], ['/styles.css', ['styles.css', 'text/css']],
   ['/subtitle-layout.mjs', ['subtitle-layout.mjs', 'text/javascript']],
+  ['/english-display.mjs', ['english-display.mjs', 'text/javascript']],
   ['/cantones', ['cantones.html', 'text/html']], ['/cantones/', ['cantones.html', 'text/html']],
   ['/cantones.mjs', ['cantones.mjs', 'text/javascript']], ['/cantones-i18n.mjs', ['cantones-i18n.mjs', 'text/javascript']],
   ['/cantones.css', ['cantones.css', 'text/css']],
@@ -153,6 +154,8 @@ const server = http.createServer(async (req, res) => {
       const glossary = Buffer.from(String(req.headers['x-glossary'] || ''), 'base64').toString('utf8');
       if (glossary.length > 2000) throw new Error('术语表超过 2000 字');
       const profile = req.headers['x-workflow-profile'] === 'cantones' ? CANTONES_PROFILE : null;
+      const visualReview = req.headers['x-visual-review'] ?? 'off';
+      if (!['off', 'on'].includes(visualReview)) throw Error('Invalid visual review setting');
       if (process.env.CANTONES_ONLY === '1' && !profile) throw new Error('Choose the Cantonese workflow');
       const id = randomUUID(); const dir = jobDir(id);
       // Reserve the single worker while a file is uploading as well.
@@ -163,13 +166,13 @@ const server = http.createServer(async (req, res) => {
         const measure = new Transform({ transform(chunk, _encoding, callback) { size += chunk.length; hash.update(chunk); callback(null, chunk); } });
         await pipeline(req, measure, createWriteStream(path.join(dir, `source${ext}`)));
         if (!size) throw new Error('媒体文件为空');
-        await writeJson(path.join(dir, 'job.json'), { id, filename, sourceFile: `source${ext}`, sourceHash: hash.digest('hex'), createdAt: new Date().toISOString(), mode, glossary, workflowVersion: WORKFLOW_VERSION, ...(profile ? { profile } : {}) });
+        await writeJson(path.join(dir, 'job.json'), { id, filename, sourceFile: `source${ext}`, sourceHash: hash.digest('hex'), createdAt: new Date().toISOString(), mode, glossary, workflowVersion: WORKFLOW_VERSION, ...(profile ? { profile, visualReview: visualReview === 'on' } : {}) });
         await writeJson(path.join(dir, 'status.json'), { id, stage: 'queued', message: '文件上传完成', progress: 3 });
       } finally { running.delete(id); }
       await startJob(id);
       send(res, 201, { id }); return;
     }
-    const match = url.pathname.match(/^\/api\/jobs\/([a-f0-9-]+)(?:\/(result|resume|review|media|frame|translate|export|confirm-source|save-english))?$/);
+    const match = url.pathname.match(/^\/api\/jobs\/([a-f0-9-]+)(?:\/(result|resume|review|media|frame|audio-evidence|translate|export|confirm-source|save-english|source-review-report))?$/);
     if (match) {
       const [, id, action] = match; const dir = jobDir(id);
       const job = await readJson(path.join(dir, 'job.json'));
@@ -180,13 +183,37 @@ const server = http.createServer(async (req, res) => {
         if (!original) { send(res, 409, { error: '字幕尚未完成' }); return; }
         const review = await readJson(path.join(dir, 'review.json'));
         const project = review || original;
-        send(res, 200, { original, review, ...(job.profile === CANTONES_PROFILE ? { revision: projectRevision(project), sourceQuestions: project.sourceDecision ? [] : sourceQuestions(project), englishWarnings: project.kind === 'english-draft' ? englishWarnings(project) : [] } : {}) }); return;
+        send(res, 200, { original, review, ...(job.profile === CANTONES_PROFILE ? { revision: projectRevision(project), sourceQuestions: sourceQuestions(project), englishWarnings: project.kind === 'english-draft' ? englishWarnings(project) : [] } : {}) }); return;
       }
       if (req.method === 'GET' && action === 'media') { await serveMedia(req, res, path.join(dir, job.sourceFile)); return; }
       if (req.method === 'GET' && action === 'frame') {
-        const frame = url.searchParams.get('id'); if (!/^f\d{6}$/.test(frame)) throw new Error('截图编号无效');
+        const frame = url.searchParams.get('id'); if (!/^f\d{6,12}(?:-left[0-3]|-header)?$/u.test(frame??'')) throw new Error('截图编号无效');
         const bytes = await fs.readFile(path.join(dir, 'frames', `${frame}.jpg`));
+        if(frame.includes('-')){
+          const evidence=await readJson(path.join(dir,'focused-source-evidence.json'));
+          const crop=evidence?.proposals?.flatMap(p=>p.frames??[]).find(f=>f.id===frame);
+          if(evidence?.sourceVideoSha256!==job.sourceHash||!crop||createHash('sha256').update(bytes).digest('hex')!==crop.sha256)throw Error('Crop evidence source or bytes changed');
+        }
         res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=3600' }); res.end(bytes); return;
+      }
+      if(req.method==='GET'&&action==='audio-evidence'){
+        const windowId=url.searchParams.get('id'),variant=url.searchParams.get('variant');
+        if(!/^a\d{3}-[a-f0-9]{12}$/u.test(windowId??'')||!['normal','slow'].includes(variant))throw Error('Invalid audio evidence id');
+        const record=await readJson(path.join(dir,'targeted-audio-review.json'));
+        if(!record||record.sourceVideoSha256!==job.sourceHash)throw Error('Audio evidence source mismatch');
+        const result=record.results.find(r=>r.id===windowId),clip=result?.recognitions.find(r=>r.variant===variant);
+        if(!clip||clip.file!==`audio-evidence-${windowId}-${variant}.mp3`)throw Error('Audio evidence not found');
+        if(createHash('sha256').update(await fs.readFile(path.join(dir,clip.file))).digest('hex')!==clip.audioSha256)throw Error('Audio evidence bytes changed');
+        await serveMedia(req,res,path.join(dir,clip.file));return;
+      }
+      if(req.method==='GET'&&action==='source-review-report'){
+        if(job.profile!==CANTONES_PROFILE||running.has(id))throw Error('Source review report is not ready');
+        const project=await readJson(path.join(dir,'review.json'),await readJson(path.join(dir,'result.json')));
+        if(!project||project.kind!=='english-draft')throw Error('English is not ready');
+        const delivery=cantonesDelivery(project);
+        const report={kind:'subtitle-review-report',manifest:delivery.manifest,warnings:delivery.warnings};
+        res.writeHead(200,{'content-type':'application/json; charset=utf-8','content-disposition':'attachment; filename="subtitle-review.json"','cache-control':'no-store'});
+        res.end(JSON.stringify(report,null,2));return;
       }
       if (req.method === 'GET' && action === 'export') {
         if (running.has(id)) throw new Error('请等待任务处理完成');
@@ -194,7 +221,8 @@ const server = http.createServer(async (req, res) => {
         if (!project) throw new Error('任务尚无可导出的结果');
         if (job.profile === CANTONES_PROFILE) {
           const delivery = cantonesDelivery(project);
-          res.writeHead(200, { 'content-type': 'application/x-subrip; charset=utf-8', 'content-disposition': `attachment; filename="subtitles.srt"; filename*=UTF-8''${encodeURIComponent(delivery.filename)}`, 'cache-control': 'no-store' });
+          res.writeHead(200, { 'content-type': 'application/x-subrip; charset=utf-8', 'content-disposition': `attachment; filename="subtitles.srt"; filename*=UTF-8''${encodeURIComponent(delivery.filename)}`, 'cache-control': 'no-store',
+            'x-subtitle-source-review-count':String(new Set(delivery.manifest.sourceUncertainty.warnings.map(w=>w.id)).size) });
           res.end(delivery.content); return;
         }
         const final = url.searchParams.get('final') === 'true', bundle = subtitleBundle(project, { final });
@@ -207,14 +235,17 @@ const server = http.createServer(async (req, res) => {
         // Reserve the worker across read/validate/write to reject concurrent
         // saves and uploads, including two tabs confirming the same revision.
         running.add(id);
+        let reuseEnglish=false;
         try {
           const project = await readJson(path.join(dir, 'review.json'), await readJson(path.join(dir, 'result.json')));
           const body = await readBody(req);
           const next = action === 'confirm-source' ? confirmCantonesSource(project, body) : saveCantonesEnglish(project, body);
+          reuseEnglish=action==='confirm-source'&&next.kind==='english-draft'&&next.translationSourceHash===sourceHash(next.rows)&&!next.rows.some(r=>r.stale);
           await writeJson(path.join(dir, 'revisions', `${Date.now()}-${randomUUID().slice(0, 8)}.json`), next);
           await writeJson(path.join(dir, 'review.json'), next);
         } finally { running.delete(id); }
-        if (action === 'confirm-source') await startJob(id, 'translation');
+        if(action==='confirm-source'&&reuseEnglish)await writeJson(path.join(dir,'status.json'),{id,stage:'done',message:'Source review saved; existing English retained',progress:100,updatedAt:new Date().toISOString()});
+        else if (action === 'confirm-source') await startJob(id, 'translation');
         send(res, 200, { id }); return;
       }
       if (req.method === 'POST' && action === 'translate') {

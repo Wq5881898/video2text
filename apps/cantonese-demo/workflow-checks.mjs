@@ -1,6 +1,7 @@
 import { digest } from './model-client.mjs';
 import { scanTerminology, planScreenshotChecks } from './terminology-review.mjs';
 import { validateRows } from './public/subtitles.mjs';
+import {planEvidenceReviews,EVIDENCE_REVIEW_POLICY} from './evidence-review.mjs';
 
 export const WORKFLOW_VERSION = 'minimax-yue-review-v2.1';
 export const sourceHash = rows => digest(rows.map(({ id, start, end, yue }) => ({ id, start, end, yue })));
@@ -11,7 +12,8 @@ export function generalLexicon(lexicon) {
     protectedTerms: lexicon.protectedTerms, reviewGuidance: lexicon.reviewGuidance ?? [],
     rules: lexicon.rules.filter(rule => !rule.documentSpecific && !rule.rowIds).map(({ source: _source, ...rule }) => rule), documentCorrections: [] };
 }
-export function reviewTriggers(rows, lexicon) {
+export function reviewTriggers(rows, lexicon, {evidencePolicy}={}) {
+  if(evidencePolicy===EVIDENCE_REVIEW_POLICY)return planEvidenceReviews(rows,generalLexicon(lexicon));
   const checks = planScreenshotChecks(rows, generalLexicon(lexicon));
   // Discovery is independent of the dictionary. Names and standalone years,
   // prices and periods can be wrong even when they look plausible.
@@ -25,7 +27,7 @@ export function sourceAudioRisks(rows, proposals, lexicon, duration) {
   const findings=scanTerminology(rows,generalLexicon(lexicon)).filter(f=>f.contextMatches&&['audio','review'].includes(f.mode));
   return rows.flatMap(row=>{
     const p=proposals.find(p=>p.id===row.id),known=findings.filter(f=>f.rowId===row.id);
-    const issues=p?.issues??[],numeric=(p?.changes??[]).filter(c=>c.category==='number');
+    const issues=(p?.issues??[]).filter(i=>i.action!=='informational'),numeric=(p?.changes??[]).filter(c=>c.category==='number');
     if(!known.length&&!issues.length&&!numeric.length)return [];
     return [{id:row.id,start:Math.max(0,row.start-6),end:Math.min(duration,row.end+6),
       score:known.length*80+numeric.length*10+issues.reduce((n,i)=>n+(/听|聽|发音|發音|音频|音頻|英文|数字|數字|缩写|縮寫|術語|术语|品牌/u.test(i.reason)?3:1),0),
@@ -33,11 +35,15 @@ export function sourceAudioRisks(rows, proposals, lexicon, duration) {
       triggerRuleIds:known.map(f=>f.ruleId),selection:'Source lexicon triggers plus model review; not a confidence estimate'}];
   }).sort((a,b)=>b.score-a.score||a.start-b.start);
 }
-export function paragraphBatches(rows, { maxRows = 8, maxSeconds = 35 } = {}) {
+export function paragraphBatches(rows, { maxRows = 8, maxSeconds = 35, semanticBoundaries = false } = {}) {
   const groups = []; let group = [];
   for (const row of rows) {
     const last = group.at(-1);
-    if (last && (group.length >= maxRows || row.end - group[0].start > maxSeconds || row.start - last.end > 1.2)) { groups.push(group); group = []; }
+    const complete = last && /[。！？!?；;.]\s*$/u.test(last.yue);
+    const speakerChange = last && last.speaker != null && row.speaker != null && last.speaker !== row.speaker;
+    // A hesitation may split display timing without splitting translation context.
+    const pauseLimit = semanticBoundaries && !complete ? 3.5 : 1.2;
+    if (last && (group.length >= maxRows || row.end - group[0].start > maxSeconds || row.start - last.end > pauseLimit || semanticBoundaries && speakerChange)) { groups.push(group); group = []; }
     group.push(row);
     if (group.length >= 3 && /[。！？!?]\s*$/u.test(row.yue)) { groups.push(group); group = []; }
   }

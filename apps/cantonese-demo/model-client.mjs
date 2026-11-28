@@ -78,7 +78,7 @@ export async function recordedRequest(dir, key, { url, apiKey, body, headers = {
   throw new Error('请求记录数量超出限制，请检查本地任务记录');
 }
 
-export async function modelTool(dir, key, config, { prompt, input, tool, images = [], validate, retryUnknown = false, fetchImpl, runtime = {}, maxTokens = 12000, maxRepairs = 2, timeout = 180000 }) {
+export async function modelTool(dir, key, config, { prompt, input, tool, images = [], validate, retryUnknown = false, fetchImpl, runtime = {}, maxTokens = 12000, maxRepairs = 2, timeout = 180000, beforeRequest }) {
   const content = [{ type: 'text', text: JSON.stringify(input) }];
   for (const frame of images) {
     content.push({ type: 'text', text: `${frame.id}：原视频 ${frame.time} 秒` });
@@ -90,6 +90,9 @@ export async function modelTool(dir, key, config, { prompt, input, tool, images 
   if (!/M3\.1/i.test(config.model)) body.thinking = { type: 'disabled' };
   let last;
   for (let repair = 0; repair <= maxRepairs; repair++) {
+    // A bounded scheduler can stop later stages/repairs before an intent is
+    // created. A request already committed to recordedRequest is drained.
+    await beforeRequest?.();
     const payload = await recordedRequest(dir, `${key}-schema${repair}`, { url: messagesEndpoint(config.baseUrl), apiKey: config.apiKey, headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' }, body, retryUnknown, fetchImpl, runtime, timeout });
     try {
       if (payload.stop_reason === 'max_tokens') throw new Error('模型输出被截断');

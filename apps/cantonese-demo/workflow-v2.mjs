@@ -3,17 +3,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJson, runProcess } from './pipeline.mjs';
 import { normalizeMiniMaxUnits, captionMiniMaxUnits } from './minimax-asr.mjs';
+import { segmentSourceUnits, SOURCE_SEGMENTATION } from './source-segmentation.mjs';
 import { modelTool, digest, digestFile } from './model-client.mjs';
 import { recordedAsrRequest } from './asr-request.mjs';
 import { WORKFLOW_VERSION, generalLexicon, reviewTriggers, paragraphBatches, sourceHash, assertSourceApproved, remainingKnownTerms } from './workflow-checks.mjs';
 import { applyConfirmedTerminology, verifyProtectedTerms } from './terminology-review.mjs';
-import { VISUAL_REVIEW_PROMPT, REVIEW_TOOL, canonicalizeVisualPatches, quarantineVisualEvidence, validateVisualReview, applyLocalChanges } from './visual-review.mjs';
+import { VISUAL_REVIEW_PROMPT, REVIEW_TOOL, SOURCE_REVIEW_METADATA_POLICY, LEGACY_SOURCE_REVIEW_METADATA_POLICY, canonicalizeVisualPatches, quarantineVisualEvidence, validateVisualReview, applyLocalChanges } from './visual-review.mjs';
 import { validateRows } from './public/subtitles.mjs';
 import { ensureWrittenChinese } from './written-chinese.mjs';
 import { criticalTranslationIssues } from './translation-critical-checks.mjs';
 import { semanticContracts } from './semantic-repair.mjs';
 import { visualInventory } from './visual-inventory.mjs';
 import { sourceMediaDuration, mediaWorkTimeoutMs } from './public/media-policy.mjs';
+import { EVIDENCE_REVIEW_POLICY, sourceFramePlan, quarantineEvidenceCorrections,evidenceReviewTool } from './evidence-review.mjs';
+import {runTargetedAudioReview,proposeAudioSourceCandidates,AUDIO_REVIEW_POLICY,AUDIO_REVIEW_CONTEXT_POLICY,AUDIO_REVIEW_POLICIES} from './targeted-audio-review.mjs';
+import {FOCUSED_EVIDENCE_POLICY,runFocusedSourceEvidence} from './focused-source-evidence.mjs';
+import { orderedBatches } from './ordered-batches.mjs';
 
 // Keep informational notes separate from unresolved words in the simple demo.
 // Missing visual corroboration alone is not a transcription error.
@@ -21,6 +26,7 @@ const SIMPLE_REVIEW_TOOL = structuredClone(REVIEW_TOOL);
 const SIMPLE_ISSUE = SIMPLE_REVIEW_TOOL.input_schema.properties.rows.items.properties.issues.items;
 SIMPLE_ISSUE.required.push('action');
 SIMPLE_ISSUE.properties.action = { type: 'string', enum: ['requires-review', 'informational'] };
+const EVIDENCE_REVIEW_TOOL=evidenceReviewTool(SIMPLE_REVIEW_TOOL);
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const read = file => readJson(path.join(ROOT, file));
@@ -95,18 +101,24 @@ const context = (rows, target) => {
   return { before: rows.slice(Math.max(0, first - 3), first).map(thin), after: rows.slice(last, last + 3).map(thin) };
 };
 
-export async function prepareSource(dir, config, update, { retryUnknown = false, independentVisualInventory = false, asrFetchImpl } = {}) {
+export async function prepareSource(dir, config, update, { retryUnknown = false, independentVisualInventory = false, asrFetchImpl, fast = false } = {}) {
   const job = await readJson(path.join(dir, 'job.json'));
   if (job.sourceHash && await digestFile(path.join(dir, job.sourceFile)) !== job.sourceHash) throw new Error('源媒体指纹已变化，不能将新视频画面与旧识别结果混用，请新建任务');
   const cpFile = path.join(dir, 'workflow-checkpoint.json');
   const cp = await readJson(cpFile, {}), save = () => writeJson(cpFile, cp);
   const lexicon = generalLexicon(await read('financial-error-lexicon.json'));
   if (!cp.settings) {
-    cp.settings = { version: WORKFLOW_VERSION, asrModel: config.asr.model, asrEndpoint: config.asr.endpoint, asrKeyHash: digest(config.asr.apiKey), translationModel: config.translation.model, translationEndpoint: config.translation.baseUrl, keyHash: digest(config.translation.apiKey), lexiconVersion: lexicon.version };
+    cp.settings = { version: WORKFLOW_VERSION, ...(job.profile === 'cantones-v1' ? { segmentationPolicy: SOURCE_SEGMENTATION,evidenceReviewPolicy:EVIDENCE_REVIEW_POLICY,audioReviewPolicy:AUDIO_REVIEW_POLICY,focusedEvidencePolicy:FOCUSED_EVIDENCE_POLICY,sourceReviewMetadataPolicy:job.sourceReviewMetadataPolicy ?? LEGACY_SOURCE_REVIEW_METADATA_POLICY } : {}), asrModel: config.asr.model, asrEndpoint: config.asr.endpoint, asrKeyHash: digest(config.asr.apiKey), translationModel: config.translation.model, translationEndpoint: config.translation.baseUrl, keyHash: digest(config.translation.apiKey), lexiconVersion: lexicon.version };
     await writeJson(path.join(dir, 'lexicon-snapshot.json'), lexicon); await save();
   }
   if (cp.settings.version !== WORKFLOW_VERSION || cp.settings.asrModel !== config.asr.model || cp.settings.translationModel !== config.translation.model || cp.settings.asrKeyHash !== digest(config.asr.apiKey) || cp.settings.keyHash !== digest(config.translation.apiKey) || cp.settings.asrEndpoint !== config.asr.endpoint || cp.settings.translationEndpoint !== config.translation.baseUrl) throw new Error('任务使用的流程、模型、地址或Key已变化，请恢复原配置或新建任务');
   const frozenLexicon = await readJson(path.join(dir, 'lexicon-snapshot.json'));
+  if (cp.settings.segmentationPolicy && cp.settings.segmentationPolicy !== SOURCE_SEGMENTATION) throw Error('Unknown frozen source segmentation policy');
+  if(cp.settings.evidenceReviewPolicy&&cp.settings.evidenceReviewPolicy!==EVIDENCE_REVIEW_POLICY)throw Error('Unknown frozen evidence-review policy');
+  if(cp.settings.audioReviewPolicy&&!AUDIO_REVIEW_POLICIES.includes(cp.settings.audioReviewPolicy))throw Error('Unknown frozen audio-review policy');
+  if(cp.settings.focusedEvidencePolicy&&cp.settings.focusedEvidencePolicy!==FOCUSED_EVIDENCE_POLICY)throw Error('Unknown frozen focused-evidence policy');
+  if(cp.settings.sourceReviewMetadataPolicy&&![SOURCE_REVIEW_METADATA_POLICY,LEGACY_SOURCE_REVIEW_METADATA_POLICY].includes(cp.settings.sourceReviewMetadataPolicy))throw Error('Unknown frozen source-review metadata policy');
+  const typedEvidence=cp.settings.evidenceReviewPolicy===EVIDENCE_REVIEW_POLICY;
   if (!cp.media) {
     await update('extracting', '提取音轨，保留视频时间与静音', 8);
     const source = path.join(dir, job.sourceFile);
@@ -124,10 +136,9 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
   }
   const duration = cp.media.duration;
   if (!cp.sourceRows) {
-    const units = [];
     const encoding = asrUploadEncoding(cp.media);
-    for (const chunk of cp.media.chunks) {
-      await update('transcribing', `MiniMax识别音轨 ${chunk.index + 1}/${cp.media.chunks.length}（粤语）`, 15 + Math.round(20 * chunk.index / cp.media.chunks.length));
+    await update('transcribing', 'MiniMax识别音轨（粤语）', 15);
+    const chunks = await orderedBatches(cp.media.chunks, fast ? 2 : 1, async (chunk, _index, { assertOpen }) => {
       const file = path.join(dir, `chunk-${chunk.index}.${encoding.format}`);
       try { await fs.access(file); } catch (error) {
         if (error.code !== 'ENOENT') throw error;
@@ -142,28 +153,52 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
       const bytes = await fs.readFile(file);
       if (bytes.length > 50 * 1024 * 1024 || chunk.duration > 500) throw new Error('音频分块超出ASR限制');
       const form = new FormData(); form.append('file', new Blob([bytes], { type: encoding.mimeType }), `chunk-${chunk.index}.${encoding.format}`); form.append('model', config.asr.model); form.append('response_format', 'verbose_json'); form.append('timestamp_level', 'word');
+      assertOpen();
       const raw = await recordedAsrRequest(dir, `asr-${chunk.index}`, config.asr, { body: form, identity: { model: config.asr.model, language: 'yue', response_format: 'verbose_json', timestamp_level: 'word', offset: chunk.offset, duration: chunk.duration, audioSha256: digest(bytes) }, retryUnknown, fetchImpl: asrFetchImpl });
-      units.push(...normalizeMiniMaxUnits(raw, chunk.offset, chunk.duration, chunk.index));
-    }
-    const rows = captionMiniMaxUnits(units, { maxSeconds: 4.8, maxCharacters: 30 });
+      return normalizeMiniMaxUnits(raw, chunk.offset, chunk.duration, chunk.index);
+    }, (count, total) => update('transcribing', `MiniMax识别音轨 ${count}/${total}（粤语）`, 15 + Math.round(20 * count / total)));
+    const units = chunks.flat();
+    // Existing checkpoints keep their original segmentation and paid caches.
+    const rows = cp.settings.segmentationPolicy === SOURCE_SEGMENTATION
+      ? segmentSourceUnits(units, { protectedTerms: [...(frozenLexicon.protectedTerms ?? []), ...frozenLexicon.rules.flatMap(r => [r.canonical, ...(r.correctAliases ?? [])])] })
+      : captionMiniMaxUnits(units, { maxSeconds: 4.8, maxCharacters: 30 });
     if (!rows.length) throw new Error('音频没有可用的带时间语音，需要检查原音');
     if (rows.some(r => r.end > duration + 0.1)) throw new Error('识别时间超出原视频');
     await writeJson(path.join(dir, 'asr-units.json'), units);
     await writeJson(path.join(dir, 'source-original.json'), rows); cp.sourceRows = rows; await save();
   }
-  const inventory = independentVisualInventory ? await visualInventory(dir, path.join(dir, job.sourceFile), { ...cp.media, duration }, config, update, { retryUnknown }) : null;
+  if (fast) {
+    await update('dictionary-checking', '套用已確認的易錯詞規則', 42);
+    const corrected = applyConfirmedTerminology(cp.sourceRows, frozenLexicon);
+    const rows = corrected.rows.map(row => ({
+      ...row,
+      sourceIssues: corrected.pending.filter(item => item.rowId === row.id && item.contextMatches)
+        .map(item => ({ text: item.from, suggestion: item.to, reason: item.reason, frameIds: [] })),
+    }));
+    return {
+      version: 2, workflowVersion: WORKFLOW_VERSION, kind: 'source-review', jobId: job.id,
+      filename: job.filename, sourceHash: job.sourceHash, duration, createdAt: job.createdAt,
+      glossary: job.glossary, settings: cp.settings, rows, visualReview: false,
+      residualTerms: corrected.residual, wholeFilmAccepted: false,
+      models: { recognition: cp.settings.asrModel, sourceLanguage: 'yue', translation: cp.settings.translationModel },
+    };
+  }
+  const inventory = independentVisualInventory ? await visualInventory(dir, path.join(dir, job.sourceFile), { ...cp.media, duration }, config, update, { retryUnknown,typedEvidence }) : null;
   if (!cp.reviewedRows) {
     const initial = applyConfirmedTerminology(cp.sourceRows, frozenLexicon);
-    const triggers = reviewTriggers(initial.rows, frozenLexicon);
+    const triggers = reviewTriggers(initial.rows, frozenLexicon,{evidencePolicy:cp.settings.evidenceReviewPolicy});
     await writeJson(path.join(dir, 'review-triggers.json'), triggers);
-    const groups = paragraphBatches(initial.rows, { maxRows: 6, maxSeconds: 28 });
+    const groups = paragraphBatches(initial.rows, { maxRows: 6, maxSeconds: 28, semanticBoundaries: cp.settings.segmentationPolicy === SOURCE_SEGMENTATION });
     const reviewed = []; await fs.mkdir(path.join(dir, 'frames'), { recursive: true });
     for (let n = 0; n < groups.length; n++) {
       const targets = groups[n], frames = [];
       await update('source-checking', `词库与图文审校 ${n + 1}/${groups.length}`, 36 + Math.round(18 * n / groups.length));
       if (cp.media.video) {
-        // Every cue receives a matching frame, including terms not in a dictionary.
-        const times = [...new Set(targets.map(row => Math.round((row.start + row.end) / 2 * 10) / 10))];
+        // Typed jobs use selective frames with mandatory terminology coverage;
+        // legacy checkpoints retain the original per-cue image selection.
+        const planned=typedEvidence?sourceFramePlan(targets,triggers,inventory,duration):null;
+        if(planned)await writeJson(path.join(dir,`review-frame-plan-${n}.json`),planned);
+        const times = planned?planned.frames.map(f=>f.time):[...new Set(targets.map(row => Math.round((row.start + row.end) / 2 * 10) / 10))];
         for (const time of times) {
           const id = `f${String(Math.round(time * 10)).padStart(6, '0')}`, file = path.join(dir, 'frames', `${id}.jpg`);
           try { await fs.access(file); } catch { await runProcess(config.ffmpeg, ['-v', 'error', '-y', '-ss', String(Math.min(time, duration - 0.05)), '-i', path.join(dir, job.sourceFile), '-frames:v', '1', '-vf', 'scale=1280:-2', file]); }
@@ -176,13 +211,14 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
         precisionPolicy: '保留口述约数；没有本片同对象授权不得用画面精确值扩写。', referenceIncluded: false,
         ...(inventory ? { visualInventory: inventory.frames.filter(f => f.time >= targets[0].start - 15 && f.time <= targets.at(-1).end + 5), ocrIsUnverified: true, inventoryInstruction: 'Independent OCR is fallible context. Verify corrections against the actual attached same-time images.' } : {}) };
       await writeJson(path.join(dir, `review-frames-${n}.json`), frames.map(({ path: _, ...f }) => f));
-      const response = await modelTool(dir, `source-review-${n}`, config.translation, { prompt: VISUAL_REVIEW_PROMPT + (independentVisualInventory ? '\n本介面使用繁體中文；reason請用繁體中文。原始粤語、英文專名與引文不得為了介面語言而轉換。每項issue都要標註action：真正有缺詞、近音歧義、詞庫要求回聽或同一對象音圖衝突時為requires-review；僅缺乏圖表佐證、一般觀察或未要求改字的提醒為informational。任務是校正轉寫，無須驗證講者市場觀點的真偽。沒有圖中證據不等於原文有錯；明確說percent就是百分比，不能無端懷疑為百分點。' : ''), input, tool: independentVisualInventory ? SIMPLE_REVIEW_TOOL : REVIEW_TOOL, images: frames, retryUnknown,
+      const response = await modelTool(dir, `source-review-${n}`, config.translation, { prompt: VISUAL_REVIEW_PROMPT + (independentVisualInventory ? '\n本介面使用繁體中文；reason請用繁體中文。原始粤語、英文專名與引文不得為了介面語言而轉換。每項issue都要標註action：真正有缺詞、近音歧義、詞庫要求回聽或同一對象音圖衝突時為requires-review；僅缺乏圖表佐證、一般觀察或未要求改字的提醒為informational。任務是校正轉寫，無須驗證講者市場觀點的真偽。沒有圖中證據不等於原文有錯；明確說percent就是百分比，不能無端懷疑為百分點。' : '')+(typedEvidence?'\n本輪使用結構化圖證。每項changes需visualEvidence；language_context填null。圖證須引用本次附圖，observedText逐字抄可讀文字，sourceObject與frameObject使用同一對象的相同規範名稱，objectMatch明示同一或不確定。valueRole區分名稱、指標周期、口述值、參考值和無關值；圖上參考價格不是口述變動幅度。看不清、只猜近音、衣服顏色、缺乏圖中文字、口頭停頓或普通英語單詞都不能據此改字。口述約數保留約數。沒有實質疑點的口語重複僅列informational，不增加回聽任務。':''), input, tool: typedEvidence?EVIDENCE_REVIEW_TOOL:independentVisualInventory ? SIMPLE_REVIEW_TOOL : REVIEW_TOOL, images: frames, retryUnknown,
         validate: payload => {
           if (independentVisualInventory && (!Array.isArray(payload?.rows) || payload.rows.some(row => !Array.isArray(row.issues) || row.issues.some(issue => !['requires-review', 'informational'].includes(issue.action))))) throw Error('Source issues must distinguish unresolved words from informational notes');
           const normalized = canonicalizeVisualPatches(payload, targets).payload;
           if (independentVisualInventory) for (const row of normalized.rows) for (const issue of row.issues) issue.action ??= 'requires-review';
-          const checked = quarantineVisualEvidence(normalized, targets, frames.map(f => f.id));
-          return { ...validateVisualReview(checked.payload, targets, frames.map(f => f.id)), quarantinedEvidence: checked.quarantinedEvidence };
+          const checked = quarantineVisualEvidence(normalized, targets, frames.map(f => f.id), { quarantineUnreferencedTerms: cp.settings.sourceReviewMetadataPolicy === SOURCE_REVIEW_METADATA_POLICY });
+          const corroborated=typedEvidence?quarantineEvidenceCorrections(checked.payload,targets,{frames,inventory,pending:initial.pending,lexicon:frozenLexicon}):{payload:checked.payload,rejected:[]};
+          return { ...validateVisualReview(corroborated.payload, targets, frames.map(f => f.id)), quarantinedEvidence: [...checked.quarantinedEvidence,...corroborated.rejected] };
         } });
       await writeJson(path.join(dir, `review-evidence-${n}.json`), { quarantinedEvidence: response.quarantinedEvidence });
       for (const row of response.rows) {
@@ -206,10 +242,28 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
     }
     cp.reviewedRows = reviewed; await save();
   }
+  if(cp.settings.focusedEvidencePolicy===FOCUSED_EVIDENCE_POLICY&&!cp.focusedEvidence){
+    cp.focusedEvidence=await runFocusedSourceEvidence(dir,config,cp.reviewedRows,frozenLexicon,{duration,sourcePath:path.join(dir,job.sourceFile),sourceVideoSha256:job.sourceHash},update,{retryUnknown});
+    cp.reviewedRows=cp.focusedEvidence.rows;await save();
+  }
+  if(typedEvidence&&!cp.audioReview){
+    cp.audioReview=await runTargetedAudioReview(dir,config,cp.reviewedRows,frozenLexicon,{duration,sourceVideoSha256:job.sourceHash},update,{retryUnknown,asrFetchImpl,policy:cp.settings.audioReviewPolicy??AUDIO_REVIEW_CONTEXT_POLICY});
+    cp.reviewedRows=cp.reviewedRows.map(row=>({...row,audioRechecks:cp.audioReview.results.filter(r=>r.rowIds.includes(row.id))}));await save();
+  }
+  if(typedEvidence&&!cp.audioReviewSuggestions){
+    cp.audioReviewSuggestions=await proposeAudioSourceCandidates(dir,config,cp.reviewedRows,cp.audioReview,{retryUnknown});
+    cp.reviewedRows=cp.reviewedRows.map(row=>{
+      const suggestion=cp.audioReviewSuggestions.find(s=>s.id===row.id&&!s.held);
+      return suggestion?{...row,audioRecheckSuggestion:suggestion,sourceIssues:[...(row.sourceIssues??[]),
+       {text:row.yue,suggestion:suggestion.suggestedText,reason:`原速／慢速雙引句支持的機器候選，仍需人工回聽：${suggestion.reason}`,frameIds:[],action:'requires-review',kind:'audio-supported-proposal'}]}:row;
+    });await save();
+  }
   const project = { version: 2, workflowVersion: WORKFLOW_VERSION, kind: 'source-review', jobId: job.id, filename: job.filename, sourceHash: job.sourceHash, duration,
     createdAt: job.createdAt, glossary: job.glossary, models: { recognition: cp.settings.asrModel, sourceLanguage: 'yue', translation: cp.settings.translationModel }, settings: cp.settings,
     sourceApproval: null, translationSourceHash: null, rows: cp.reviewedRows, sourceIntegrity: { rawRows: cp.sourceRows.length, candidateRows: cp.reviewedRows.length },
     residualTerms: remainingKnownTerms(cp.reviewedRows, frozenLexicon), wholeFilmAccepted: false,
+    ...(cp.focusedEvidence?{focusedEvidenceSummary:{policy:cp.focusedEvidence.policy,targets:cp.focusedEvidence.plan.targets.length,deferred:cp.focusedEvidence.plan.deferred.map(r=>r.rowId),humanConfirmed:false}}:{}),
+    ...(cp.audioReview?{audioReviewSummary:{policy:cp.audioReview.policy,windows:cp.audioReview.results.length,sourceSeconds:cp.audioReview.plan.sourceSeconds,deferred:cp.audioReview.plan.deferred.map(r=>({rowId:r.rowId,reason:r.reason})),sameEngine:true,humanConfirmed:false}}:{}),
     notes: ['截图和模型审校不等于人工听审。', '粤语确认后才生成英文与简中。', '本次处理未使用人工基线。'] };
   if (!await readJson(path.join(dir, 'result.json'))) await writeJson(path.join(dir, 'result.json'), project);
   await update('source-review', '粤语初稿已完成，请先确认源稿，再生成英文与简中', 55);
