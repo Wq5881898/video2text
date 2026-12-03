@@ -12,6 +12,9 @@ export const PREFLIGHT_TTL_MS = 5 * 60_000;
 export function providerIdentity({ url, model, apiKey }) {
   return hash({ url, model: model ?? null, credentialHash: hash(apiKey) });
 }
+export function providerStamp({ id, adapter, model, endpoint, baseUrl, apiKey }) {
+  return hash({ id, adapter, model, endpoint, baseUrl, credential: hash(apiKey) });
+}
 function stateFile(identity, options) {
   return path.join(options.healthDir ?? DEFAULT_HEALTH_DIR, identity + '.json');
 }
@@ -34,7 +37,8 @@ export function classifyProviderFailure(status, payload) {
   if ([401, 403].includes(status)) return { kind: 'authentication', retryable: false, delayMs: 300_000 };
   if (status === 529 || /at capacity|overload|capacity.exceed|model.*busy|模型.*(?:繁忙|容量)|服务.*繁忙/iu.test(detail)) return { kind: 'capacity', retryable: true, delayMs: DEFAULT_COOLDOWN_MS };
   if (status === 429 || /rate.limit|too many requests|限流|请求.*频繁/iu.test(detail)) return { kind: 'rate_limit', retryable: true, delayMs: DEFAULT_COOLDOWN_MS };
-  if ([502, 503, 504].includes(status)) return { kind: 'unavailable', retryable: true, delayMs: DEFAULT_COOLDOWN_MS };
+  if ([502, 503, 504].includes(status)) return { kind: 'unavailable', retryable: true, delayMs: DEFAULT_COOLDOWN_MS,
+    confirmedRejection: status === 503 && /service.unavailable|temporarily.unavailable|服务.*不可用/iu.test(detail) };
   if (status === 404) return { kind: 'configuration', retryable: false, delayMs: 300_000 };
   return { kind: 'request', retryable: false, delayMs: 0 };
 }
@@ -56,6 +60,7 @@ export class ProviderServiceError extends Error {
     this.code = 'PROVIDER_' + failure.kind.toUpperCase();
     this.kind = failure.kind;
     this.httpStatus = failure.httpStatus;
+    this.confirmedRejection = Boolean(failure.confirmedRejection);
     this.retryAt = failure.retryAt ?? null;
   }
 }

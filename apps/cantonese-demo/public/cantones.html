@@ -17,6 +17,14 @@
         <span class="upload-icon" aria-hidden="true">↑</span><strong id="file-name" data-i18n="upload">拖入原影片</strong><span data-i18n="choose">或按一下選擇檔案</span><small data-i18n="limits">MP4、MOV、MKV、WebM · 不設影片時長或檔案大小上限</small>
       </label>
       <details class="glossary"><summary data-i18n="optional">補充術語</summary><label for="glossary" data-i18n="glossary">專有名稱或固定譯法（選填）</label><textarea id="glossary" maxlength="2000" rows="3" data-placeholder="glossaryHint"></textarea></details>
+      <details id="provider-settings" class="glossary" hidden>
+        <summary data-i18n="providerSettings">進階設定</summary>
+        <div class="provider-options">
+          <label><span data-i18n="recognitionProvider">粵語轉寫</span><select id="asr-provider"></select></label>
+          <label><span data-i18n="translationProvider">英文翻譯</span><select id="translation-provider"></select></label>
+        </div>
+        <label class="check"><input type="checkbox" id="provider-fallback" autocomplete="off" checked><span data-i18n="autoFallback">服務不可用時自動切換</span></label>
+      </details>
       <label class="check"><input type="checkbox" id="visual-review" autocomplete="off"><span data-i18n="visualReview">畫面核對</span></label>
       <p class="small" id="review-mode-hint" data-i18n="fastHint">快速模式：粵語轉寫、易錯詞修正及英文翻譯。</p>
       <div class="start-row"><span id="service-state" class="subtle" role="status"></span><button id="start" class="primary" disabled data-i18n="start">產生英文字幕</button></div>
@@ -28,6 +36,9 @@
     </section>
     <section id="results" hidden>
       <div class="result-heading"><div><h2 id="result-title"></h2><p id="result-intro" class="subtle"></p><p id="stats" class="small"></p></div><button id="download" class="primary" hidden data-i18n="download">下載英文 SRT</button></div>
+      <details id="used-models" class="glossary" hidden><summary data-i18n="usedModels">使用的模型</summary>
+        <div id="used-recognition"></div><div id="used-translation"></div>
+      </details>
       <p id="source-warning-summary" class="warning" hidden></p><div id="source-warning-actions" hidden><button id="review-source-again" type="button" class="secondary" data-i18n="reviewSourceAgain">核對源稿疑點</button> <a id="review-report" data-i18n="downloadReviewReport">下載審閱記錄</a></div>
       <div id="preview" class="card" hidden><video id="video" controls playsinline preload="metadata"></video><div id="caption" aria-live="off"></div><p id="caption-source-warning" class="warning" hidden></p></div>
       <div id="result-toolbar"><div class="filters" role="group"><button id="filter-pending" aria-pressed="true" data-i18n="questions">只看待確認</button><button id="filter-all" aria-pressed="false" data-i18n="all">全部字幕</button></div><button id="save" class="secondary" disabled data-i18n="save">儲存修改</button></div>

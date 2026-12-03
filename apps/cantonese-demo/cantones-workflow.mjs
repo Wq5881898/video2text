@@ -355,7 +355,7 @@ async function finishCantones(dir, config, update, options, { job, project, fast
     project = { ...project, qualityPolicy: settings.qualityPolicy, qualitySummary: { sourceGuardIssues: guarded.length, criticalIssues: translated.flatMap(r => r.semanticIssues).filter(i => i.severity === 'critical').length, referenceUsed: false, wholeFilmAccepted: false } };
   }
   project = { ...project, kind: 'english-draft', rows: translated, translationSourceHash: hash,
-    ...(config.translation.fallback ? { models: { ...project.models, translationUsed: [...translationModels].sort() } } : {}),
+    ...(config.translation.route || config.translation.fallback ? { models: { ...project.models, translationUsed: [...translationModels].sort() } } : {}),
     ...(project.sourceWarningPolicy===SOURCE_WARNING_POLICY?{translationWarningHash:sourceWarningHash(project)}:{}),
     wholeFilmAccepted: false, completedAt: new Date().toISOString() };
   if (project.englishDisplayPolicy === ENGLISH_DISPLAY) {

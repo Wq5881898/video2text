@@ -16,6 +16,7 @@ import { subtitleBundle } from './subtitle-bundle.mjs';
 import { preflight, inspectServices, validatePreflightConfig, assertServiceAvailability } from './preflight.mjs';
 import { providerErrorStatus } from './provider-runtime.mjs';
 import { CANTONES_PROFILE, runCantones, sourceQuestions, projectRevision, confirmCantonesSource, saveCantonesEnglish, cantonesDelivery, englishWarnings } from './cantones-workflow.mjs';
+import { publicProviderCatalog, selectProviderIds, resolveJobProviders, routeSignature } from './provider-catalog.mjs';
 import { MEDIA_UPLOAD_LIMITS } from './public/media-policy.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +53,14 @@ function jobDir(id) {
   return path.join(DATA, id);
 }
 
+async function currentJobStatus(dir, id, fallback = {}) {
+  // A read that started before the worker's final status write may still see
+  // the previous stage. Treat that snapshot as running until the next poll.
+  const wasRunning = running.has(id);
+  const status = await readJson(path.join(dir, 'status.json'), fallback);
+  return { ...status, running: wasRunning || running.has(id) };
+}
+
 async function startJob(id, phase = 'source', options = {}) {
   if (running.size) throw new Error('已有任务正在运行，请等待完成');
   running.add(id);
@@ -68,13 +77,15 @@ async function startJob(id, phase = 'source', options = {}) {
       job.workflowVersion ? '开始前检查审校／翻译服务连接…' : '正在接续任务…', previous.progress || 3);
   } catch (error) { running.delete(id); throw error; }
   const work = (async () => {
+    const runtimeConfig = job.providers ? resolveJobProviders(config, job.providers) : config;
+    if (job.providerSignature && job.providerSignature !== routeSignature(runtimeConfig)) throw Error('Restore the original Cantonese provider configuration');
     if (job.workflowVersion) {
       const allowTextFallback = job.profile === CANTONES_PROFILE && (job.visualReview === false || phase === 'translation');
-      const check = await preflight(config, { source: phase !== 'translation', fast: job.profile === CANTONES_PROFILE && job.visualReview === false,
+      const check = await preflight(runtimeConfig, { source: phase !== 'translation', fast: job.profile === CANTONES_PROFILE && job.visualReview === false,
         allowTextFallback, mediaTools: toolsReady.every(Boolean) });
       await writeJson(path.join(dir, 'preflight-latest.json'), check);
     }
-    if (job.profile === CANTONES_PROFILE) return runCantones(dir, config, update, options);
+    if (job.profile === CANTONES_PROFILE) return runCantones(dir, runtimeConfig, update, options);
     return job.workflowVersion ? phase === 'translation' ? translateApproved(dir, config, update, options) : prepareSource(dir, config, update, options) : runPipeline(dir, config, update);
   })();
   work.catch(async error => {
@@ -118,19 +129,25 @@ const server = http.createServer(async (req, res) => {
     if (process.env.CANTONES_ONLY === '1' && !/^\/cantones(?:\/|$)/u.test(url.pathname)) { send(res, 404, { error: 'Not found' }); return; }
     // Keep every request below /cantones on the public host; the original
     // /api routes continue to belong to the existing STT worker.
-    if (url.pathname.startsWith('/cantones/')) {
+    const cantonesRoute = url.pathname.startsWith('/cantones/');
+    if (cantonesRoute) {
       const rest = url.pathname.slice('/cantones'.length);
       if (rest !== '/') url.pathname = rest;
     }
     if (req.method === 'GET' && url.pathname === '/api/config') {
-      const asr = config.remoteAsr ?? config.asr;
-      send(res, 200, { configured: Boolean(asr.apiKey && config.translation.apiKey && toolsReady.every(Boolean)), asr: Boolean(asr.apiKey), recognitionModel: asr.model, workflowVersion: WORKFLOW_VERSION, gladia: Boolean(config.gladiaKey), translation: Boolean(config.translation.apiKey), mediaTools: toolsReady.every(Boolean), mediaStatus: publicMediaStatus(mediaStatus), translationModel: config.translation.model, services: await inspectServices(config), ...MEDIA_UPLOAD_LIMITS }); return;
+      const choices = cantonesRoute ? publicProviderCatalog(config.cantonesProviders) : null;
+      const defaults = choices?.recognition.default && choices?.translation.default
+        ? resolveJobProviders(config, selectProviderIds(config.cantonesProviders)) : config;
+      const asr = choices ? defaults.recognitionRoute?.[0] : config.remoteAsr ?? config.asr;
+      const translator = choices && !choices.translation.default ? null : defaults.translation;
+      send(res, 200, { configured: Boolean(asr?.apiKey && translator?.apiKey && toolsReady.every(Boolean)), asr: Boolean(asr?.apiKey), recognitionModel: asr?.model, workflowVersion: WORKFLOW_VERSION, gladia: Boolean(config.gladiaKey), translation: Boolean(translator?.apiKey), mediaTools: toolsReady.every(Boolean), mediaStatus: publicMediaStatus(mediaStatus), translationModel: translator?.model, services: await inspectServices(defaults), ...(choices ? { providerChoices: choices } : {}), ...MEDIA_UPLOAD_LIMITS }); return;
     }
     if (req.method === 'POST' && url.pathname === '/api/preflight') {
       if (running.size) throw new Error('已有任务正在运行，请等待完成');
       const body = await readBody(req);
       const allowTextFallback = body.profile === 'cantones' && (body.visualReview === false || body.phase === 'translation');
-      send(res, 200, await preflight(config, { source: body.phase !== 'translation', fast: body.profile === 'cantones' && body.visualReview === false,
+      const runtimeConfig = body.profile === 'cantones' ? resolveJobProviders(config, selectProviderIds(config.cantonesProviders, body.providers)) : config;
+      send(res, 200, await preflight(runtimeConfig, { source: body.phase !== 'translation', fast: body.profile === 'cantones' && body.visualReview === false,
         allowTextFallback, mediaTools: toolsReady.every(Boolean) })); return;
     }
     if (req.method === 'GET' && url.pathname === '/api/jobs') {
@@ -139,9 +156,9 @@ const server = http.createServer(async (req, res) => {
       const jobs = await Promise.all(ids.map(async id => {
         const job = await readJson(path.join(DATA, id, 'job.json'));
         if (!job) return null;
-        const status = await readJson(path.join(DATA, id, 'status.json'), { stage: 'error', message: '上传尚未完成' });
+        const status = await currentJobStatus(path.join(DATA, id), id, { stage: 'error', message: '上传尚未完成' });
         if (url.searchParams.get('profile') === 'cantones' ? job.profile !== CANTONES_PROFILE : job.profile === CANTONES_PROFILE) return null;
-        return { id, filename: job.filename, profile: job.profile, createdAt: job.createdAt, ...status, running: running.has(id) };
+        return { id, filename: job.filename, profile: job.profile, createdAt: job.createdAt, ...status };
       }));
       send(res, 200, { jobs: jobs.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 20) }); return;
     }
@@ -160,8 +177,15 @@ const server = http.createServer(async (req, res) => {
       if (!['off', 'on'].includes(visualReview)) throw Error('Invalid visual review setting');
       if (process.env.CANTONES_ONLY === '1' && !profile) throw new Error('Choose the Cantonese workflow');
       const fast = profile === CANTONES_PROFILE && visualReview === 'off';
-      validatePreflightConfig(config, { fast, mediaTools: toolsReady.every(Boolean) });
-      await assertServiceAvailability(config, { fast, allowTextFallback: fast });
+      const autoFallback = req.headers['x-provider-fallback'] ?? 'on';
+      if (!['on', 'off'].includes(autoFallback)) throw Error('Invalid provider fallback setting');
+      const providers = profile ? selectProviderIds(config.cantonesProviders, {
+        recognition: req.headers['x-asr-provider'], translation: req.headers['x-translation-provider'], autoFallback: autoFallback === 'on',
+      }) : null;
+      const runtimeConfig = providers ? resolveJobProviders(config, providers) : config;
+      validatePreflightConfig(runtimeConfig, { fast, mediaTools: toolsReady.every(Boolean) });
+      await assertServiceAvailability(runtimeConfig, { fast, allowTextFallback: fast });
+      if (running.size) throw new Error('已有任务正在运行，请等待完成');
       const id = randomUUID(); const dir = jobDir(id);
       // Reserve the single worker while a file is uploading as well.
       running.add(id);
@@ -171,7 +195,7 @@ const server = http.createServer(async (req, res) => {
         const measure = new Transform({ transform(chunk, _encoding, callback) { size += chunk.length; hash.update(chunk); callback(null, chunk); } });
         await pipeline(req, measure, createWriteStream(path.join(dir, `source${ext}`)));
         if (!size) throw new Error('媒体文件为空');
-        await writeJson(path.join(dir, 'job.json'), { id, filename, sourceFile: `source${ext}`, sourceHash: hash.digest('hex'), createdAt: new Date().toISOString(), mode, glossary, workflowVersion: WORKFLOW_VERSION, ...(profile ? { profile, visualReview: visualReview === 'on' } : {}) });
+        await writeJson(path.join(dir, 'job.json'), { id, filename, sourceFile: `source${ext}`, sourceHash: hash.digest('hex'), createdAt: new Date().toISOString(), mode, glossary, workflowVersion: WORKFLOW_VERSION, ...(profile ? { profile, visualReview: visualReview === 'on', providers, providerSignature: routeSignature(runtimeConfig) } : {}) });
         await writeJson(path.join(dir, 'status.json'), { id, stage: 'queued', message: '文件上传完成', progress: 3 });
       } finally { running.delete(id); }
       await startJob(id);
@@ -182,7 +206,7 @@ const server = http.createServer(async (req, res) => {
       const [, id, action] = match; const dir = jobDir(id);
       const job = await readJson(path.join(dir, 'job.json'));
       if (!job) { send(res, 404, { error: '任务不存在' }); return; }
-      if (req.method === 'GET' && !action) { send(res, 200, { ...await readJson(path.join(dir, 'status.json'), {}), filename: job.filename, running: running.has(id) }); return; }
+      if (req.method === 'GET' && !action) { send(res, 200, { ...await currentJobStatus(dir, id), filename: job.filename }); return; }
       if (req.method === 'GET' && action === 'result') {
         const original = await readJson(path.join(dir, 'result.json'));
         if (!original) { send(res, 409, { error: '字幕尚未完成' }); return; }
@@ -262,7 +286,7 @@ const server = http.createServer(async (req, res) => {
         await startJob(id, 'translation'); send(res, 200, { id }); return;
       }
       if (req.method === 'POST' && action === 'resume') {
-        if (!(job.workflowVersion ? config.asr.apiKey : config.gladiaKey) || !config.translation.apiKey) throw new Error('请先配置识别与翻译服务');
+        if (!job.providers && (!(job.workflowVersion ? config.asr.apiKey : config.gladiaKey) || !config.translation.apiKey)) throw new Error('请先配置识别与翻译服务');
         if (!job.workflowVersion && await readJson(path.join(dir, 'result.json'))) throw new Error('此任务已完成');
         const body = await readBody(req), phase = await readJson(path.join(dir, 'active-phase.json')), status = await readJson(path.join(dir, 'status.json'));
         if (['source-review', 'done'].includes(status?.stage)) throw new Error('当前阶段已完成，请在审阅区确认或重新生成译文');

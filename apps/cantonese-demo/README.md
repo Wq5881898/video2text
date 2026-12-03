@@ -1,9 +1,10 @@
 # Cantonese video to English subtitles
 
 The entry is `/cantones`, with Traditional Chinese and English UI. Fast mode on
-218 extracts the audio using FFmpeg, sends audio chunks to remote single-pass
-FunASR, corrects confirmed terms and translates the Cantonese to English.
-The optional frame review uses MiniMax and can pause for source confirmation.
+218 extracts audio with FFmpeg, sends the chunks to the configured ASR provider,
+corrects confirmed terms and translates the Cantonese to English. The defaults
+are MiniMax ASR and MiniMax M3. The optional frame review uses its existing
+MiniMax connection and can pause for source confirmation.
 
 Download produces an English SRT with the original media basename. The result is
 an editable automatic draft. Model review does not replace human quality review
@@ -26,13 +27,42 @@ come from `providers.json` (`providers.minimax.api_key`, `base_url`, `model`),
 legacy `minimax.json`, or `MINIMAX_API_KEY`, `MINIMAX_BASE_URL`, `MINIMAX_MODEL`.
 ASR supports the separate `MINIMAX_ASR_API_KEY`, `MINIMAX_ASR_ENDPOINT` and
 `MINIMAX_ASR_MODEL` overrides. Defaults are `asr-1.0` and `MiniMax-M3`.
-For remote FunASR in fast mode, configure `providers.funasr` in the private
-`providers.json` with `api_key`, `endpoint` set to `https://rzapi.151077.xyz`,
-and an ISO 8601 `expires_at` value. New jobs record the ASR provider in their
-checkpoint and require a single-pass result with timed text.
-Fast translation can use the configured `providers.responses` fallback on
-supported MiniMax failures. The fallback takes `api_key`, `endpoint` ending
-in `/v1/responses`, and `model`.
+For remote FunASR, configure `providers.funasr` with `api_key`, `endpoint` set
+to the service origin, and an ISO 8601 `expires_at`. For ChatGPT text translation,
+configure `providers.responses` with `api_key`, an `endpoint` ending in
+`/v1/responses`, and `model`.
+
+In Advanced settings, choose the two providers independently and toggle automatic
+fallback. The choices apply to the new job. A confirmed decline can move that
+chunk or translation batch to the next configured provider. Interrupted requests
+with unknown outcomes keep their existing recovery rules. Model details on the
+result page show the providers that actually produced the subtitles.
+
+The optional top-level `cantones` object in the same private `providers.json`
+sets defaults and fallback order. For example, when all four built-in providers
+are configured:
+
+```json
+{
+  "cantones": {
+    "recognition": { "order": ["minimax", "funasr"] },
+    "translation": { "order": ["minimax", "chatgpt"] }
+  }
+}
+```
+
+The first ID is the default. Omitted IDs are unavailable to new jobs. To add a
+provider, define its credentials in the top-level `providers` object and add an
+entry under `cantones.recognition.providers` or `cantones.translation.providers`.
+Each entry has a `provider` credential reference, `adapter`, and optional
+`label`, `model`, and `endpoint` overrides. Include its ID in `order` when that
+list is set. Current recognition adapters are `minimax-asr` (timed multipart)
+and `funasr-jobs` (single-pass timed jobs). Text adapters are `messages` and
+`responses`. Compatible endpoints can be added by configuration. A new protocol
+or text-only ASR needs an adapter that preserves the timed-result contract.
+Restart the Cantonese service to reload server configuration. Existing jobs
+retain their recorded path; an operator must restore the original connection
+configuration before resuming a job whose provider configuration changed.
 Image review uses the MiniMax Messages image/tool interface; an arbitrary chat
 completion endpoint is not an equivalent replacement. No current chat-session
 model is represented as a callable translation API.

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { readJson, writeJson } from './pipeline.mjs';
+import { ProviderServiceError, classifyProviderFailure } from './provider-runtime.mjs';
 import { timestamp } from './public/subtitles.mjs';
 
 const origin = process.env.CANTONES_NANO_STAGE_ORIGIN || 'http://127.0.0.1:18766';
@@ -48,14 +49,40 @@ export function reviewNanoSource(input, videoHash) {
     ];
     const correction = confirmed.find(([start]) => Math.abs(row.start - start) <= 0.025);
     if (correction) row.yue = row.yue.replace(correction[1], correction[2]);
-    if (row.start <= 609 && row.end >= 610) {
-      row.yue = row.yue.replace(/(?:七[萬万]三千五|73,?500)\s*(?:至|到)\s*(?:七[萬万]五|75,?000)(?:\s*[點点])?/u, '約 7,350 到 7,500 點');
-    }
-    if (row.start <= 362 && row.end >= 361) {
-      row.yue = row.yue.replace(/(油[價价]升)百(?:個|个|嘅)?\s*percent\b/iu, (_match, label) => `${label} 8%`);
-    }
   }
-  return rows;
+  return reviewVerifiedFinanceSource(rows, videoHash);
+}
+
+export function reviewVerifiedFinanceSource(rows, videoHash) {
+  if (videoHash !== financeVideo) return rows;
+  return rows.map(row => {
+    let { yue } = row;
+    if (row.start <= 610 && row.end >= 610) {
+      yue = yue.replace(/(?:七[萬万]三千五|73,?500)\s*(?:至|到)\s*(?:七[萬万]五|75,?000)(?:\s*[點点])?/u, '約 7,350 到 7,500 點');
+    }
+    if (row.start < 365 && row.end > 345) {
+      yue = yue.replace(/(油[價价](?:今日)?升(?:咗成)?)百(?:個|个|嘅)?\s*percent\b/iu, '$1 8%');
+    }
+    if (row.start >= 518 && row.start < 524 && /跌到.{0,12}接近/u.test(yue)) {
+      yue = yue.replace(/三十[。．.]\s*八(?=呢[個个]位置)/u, '三十八');
+    }
+    if (row.start >= 862 && row.start < 881) {
+      yue = yue.replace(/\bmacron\s+oscillator\b/iu, 'McClellan Oscillator');
+    }
+    if (row.start >= 642 && row.start < 647) {
+      yue = yue.replace(/\bNASD\s*一八(?=[嘅個个]*指[數数])/iu, 'Nasdaq 100');
+    }
+    if (row.start >= 740 && row.start < 746) {
+      yue = yue.replace(/之前.{0,10}leadership已經啰嗦噶啦/iu, '之前嘅領先地位已經失去咗');
+    }
+    if (row.start >= 759 && row.start < 765 && /perform\s*好[過过]/iu.test(yue)) {
+      yue = yue.replace(/\bS\s*M\s*B\s*五八/iu, 'S&P 500');
+    }
+    if (row.start >= 765 && row.start < 774 && /六月.{0,15}[時时][間间]/u.test(yue)) {
+      yue = yue.replace(/(?:辟|pick)\s*咗/iu, '見頂咗');
+    }
+    return yue === row.yue ? row : { ...row, yue };
+  });
 }
 
 export function attachNanoAudioGaps(rows, gaps) {
@@ -126,6 +153,7 @@ export function verifiedNanoEnglish(rows, videoHash) {
 }
 
 const gatewayErrors = [502, 503, 504, 530];
+// Only an explicit rejection or a confirmed missing submission can change providers.
 
 async function resolveSubmission(request, submissionId) {
   const deadline = Date.now() + 45000;
@@ -143,7 +171,7 @@ async function resolveSubmission(request, submissionId) {
   throw Error('FunASR submission is still unresolved. No audio was resent.');
 }
 
-async function submitNano(request, receiptPath, previous, file) {
+async function submitNano(request, receiptPath, previous, file, routed) {
   const receipt = previous ?? { submissionId: randomUUID().replaceAll('-', ''), attempts: 0 };
   if (!/^[a-f0-9]{32}$/u.test(receipt.submissionId ?? '')) throw Error('Previous FunASR submission has no recoverable ID');
   const audio = await fs.readFile(file);
@@ -159,7 +187,10 @@ async function submitNano(request, receiptPath, previous, file) {
     if (receipt.attempts > 0) {
       const state = await resolveSubmission(request, receipt.submissionId);
       if (state.state === 'accepted') return save(state.receipt, { recoveredReceipt: true });
-      if (receipt.attempts >= 2) throw Error('FunASR upload failed after one confirmed retry');
+      if (receipt.attempts >= 2) {
+        if (routed) throw new ProviderServiceError({ kind: 'unavailable', httpStatus: 503, confirmedRejection: true });
+        throw Error('FunASR upload failed after one confirmed retry');
+      }
       receipt.retryReason = state.state;
     }
     receipt.attempts++;
@@ -175,7 +206,11 @@ async function submitNano(request, receiptPath, previous, file) {
       return null;
     });
     if (!response || response.status === 409 || gatewayErrors.includes(response.status)) continue;
-    if (response.status !== 202) throw Error(`FunASR submit returned HTTP ${response.status}`);
+    if (response.status !== 202) {
+      const failure = routed && classifyProviderFailure(response.status, await response.json().catch(() => null));
+      if (failure) throw new ProviderServiceError({ ...failure, httpStatus: response.status });
+      throw Error(`FunASR submit returned HTTP ${response.status}`);
+    }
     const value = await response.json().catch(() => null);
     if (value) return save(value, { serverTiming: response.headers.get('server-timing') });
   }
@@ -183,12 +218,14 @@ async function submitNano(request, receiptPath, previous, file) {
 
 export async function requestTimedNano(dir, chunk, file, provider) {
   const serviceOrigin = provider?.origin ?? origin;
-  if (provider ? serviceOrigin !== 'https://rzapi.151077.xyz'
+  const routed = Boolean(provider?.id);
+  if (provider ? (routed ? !/^(?:https:\/\/|http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+$)/u.test(serviceOrigin) : serviceOrigin !== 'https://rzapi.151077.xyz')
     : !/^https:\/\/[a-z\d-]+\.trycloudflare\.com$/u.test(serviceOrigin) && serviceOrigin !== 'http://127.0.0.1:18766') {
     throw Error('Unexpected FunASR origin');
   }
-  const receiptPath = path.join(dir, `nano-remote-${chunk.index}-receipt.json`);
-  const resultPath = path.join(dir, `nano-remote-${chunk.index}-result.json`);
+  const keyPrefix = routed ? `nano-${provider.id}-${chunk.index}` : `nano-remote-${chunk.index}`;
+  const receiptPath = path.join(dir, `${keyPrefix}-receipt.json`);
+  const resultPath = path.join(dir, `${keyPrefix}-result.json`);
   const key = provider?.apiKey ?? process.env.CANTONES_NANO_STAGE_KEY;
   const deadline = Date.now() + 600000;
   const request = (route, { timeoutMs, headers, ...options } = {}) => {
@@ -202,7 +239,10 @@ export async function requestTimedNano(dir, chunk, file, provider) {
   let result = await readJson(resultPath);
   if (!result) {
     let receipt = await readJson(receiptPath);
-    if (!receipt?.poll || !receipt.result_url) receipt = await submitNano(request, receiptPath, receipt, file);
+    if (routed && !receipt?.attempts && provider.expiresAt && !(Date.parse(provider.expiresAt) > Date.now())) {
+      throw new ProviderServiceError({ kind: 'authentication', httpStatus: 401 });
+    }
+    if (!receipt?.poll || !receipt.result_url) receipt = await submitNano(request, receiptPath, receipt, file, routed);
     while (Date.now() < deadline) {
       let response;
       try { response = await request(receipt.poll); }
@@ -226,13 +266,17 @@ export async function requestTimedNano(dir, chunk, file, provider) {
           await writeJson(resultPath, result);
           break;
         }
-        if (state.status === 'failed') throw Error('Remote FunASR job failed');
+        if (state.status === 'failed') {
+          if (routed) throw new ProviderServiceError({ kind: 'unavailable', httpStatus: 503, confirmedRejection: true });
+          throw Error('Remote FunASR job failed');
+        }
       } else if (response && response.status !== 429 && !gatewayErrors.includes(response.status)) {
         throw Error(`FunASR poll returned HTTP ${response.status}`);
       }
       await pause(1000);
     }
   }
+  if (routed && !result) throw Error('FunASR job is still pending. Resume to check the same job.');
   if (result?.metadata?.asr_passes !== 1) throw Error('Remote service did not provide a single-pass FunASR result');
   if (process.env.CANTONES_NANO_REQUIRE_COLD === '1' && result.metadata.cache_hit !== false) {
     throw Error('Cold acceptance job unexpectedly used an ASR cache');

@@ -13,6 +13,7 @@ function controls() {
   $('start').disabled = !state.ready || !state.file || state.busy;
   $('file').disabled = state.busy;
   $('visual-review').disabled = state.busy;
+  for (const id of ['asr-provider', 'translation-provider', 'provider-fallback']) $(id).disabled = state.busy;
   $('history').disabled = state.busy;
   $('save').disabled = state.busy || !state.dirty;
   $('download').disabled = state.busy;
@@ -109,6 +110,26 @@ function evidence(row, items) {
     <div class="frame-list">${frames.filter(id => /^f\d{6,12}(?:-left[0-3]|-header)?$/u.test(id)).map(id => `<a href="${API}/jobs/${state.job}/frame?id=${id}" target="_blank" rel="noopener"><img src="${API}/jobs/${state.job}/frame?id=${id}" alt="${escape(id)}" loading="lazy"></a>`).join('')}</div>
     ${(row.audioRechecks??[]).filter(r=>/^a\d{3}-[a-f0-9]{12}$/u.test(r.id)).map(r=>`<section><strong>${t('audioEvidence')}</strong><p>${t(r.comparison==='agreement'?'audioAgreement':'audioConflict')}</p>${r.recognitions.filter(v=>['normal','slow'].includes(v.variant)).map(v=>`<label>${t(v.variant==='normal'?'audioNormal':'audioSlow')}</label><audio controls preload="none" src="${API}/jobs/${state.job}/audio-evidence?id=${r.id}&variant=${v.variant}"></audio><p>${escape(v.text)}</p>`).join('')}</section>`).join('')}</details>`;
 }
+function configureProviderOptions(choices) {
+  $('provider-settings').hidden = !choices;
+  if (!choices) return;
+  for (const [stage, id] of [['recognition', 'asr-provider'], ['translation', 'translation-provider']]) {
+    const select = $(id);
+    select.replaceChildren(...choices[stage].options.map(({ id, label, model }) => new Option(`${label} · ${model}`, id)));
+    select.value = choices[stage].default ?? '';
+  }
+}
+function renderUsedModels(project) {
+  const models = project.models ?? {};
+  const recognition = models.recognitionUsed?.length ? models.recognitionUsed.join(' / ') : models.recognition;
+  const translation = models.translationUsed?.length ? models.translationUsed.join(' / ')
+    : project.kind === 'english-draft' ? models.translation : null;
+  $('used-models').hidden = !(recognition || translation);
+  for (const [id, label, value] of [['used-recognition', 'recognitionProvider', recognition], ['used-translation', 'translationProvider', translation]]) {
+    $(id).hidden = !value;
+    $(id).textContent = value ? `${t(label)} · ${value}` : '';
+  }
+}
 function render() {
   const project = state.project;
   if (!project) return;
@@ -117,6 +138,7 @@ function render() {
   const questions = state.packet?.sourceQuestions || [];
   const pendingIds = new Set(sourceMode ? questions.map(q => q.id) : project.rows.filter(r => rowWarnings(r).length).map(r => r.id));
   $('results').hidden = false; $('upload-panel').hidden = true;
+  renderUsedModels(project);
   $('result-title').textContent = t(sourceMode ? 'sourceTitle' : 'resultTitle');
   $('result-intro').textContent = t(sourceMode ? 'sourceIntro' : project.visualReview === false ? 'fastResult' : 'resultIntro');
   $('stats').textContent = `${project.rows.length} ${t('count')} · ${pendingIds.size} ${t('pending')}`;
@@ -183,7 +205,10 @@ async function poll(epoch = state.epoch) {
 }
 async function openJob(id) {
   if (state.dirty) { notice('unsaved'); return; }
-  reset(); state.file = null; state.job = id; busy(true);
+  reset(); state.file = null;
+  configureProviderOptions(state.config?.providerChoices);
+  $('provider-fallback').checked = true;
+  $('provider-settings').open = false; $('used-models').open = false; state.job = id; busy(true);
   $('upload-panel').hidden = true; media(`${API}/jobs/${id}/media`);
   history.replaceState(null, '', `${location.pathname}?job=${encodeURIComponent(id)}`);
   await poll();
@@ -195,6 +220,11 @@ function upload(file) {
     xhr.setRequestHeader('x-workflow-profile', 'cantones'); xhr.setRequestHeader('x-recognition-mode', 'yue');
     xhr.setRequestHeader('x-glossary', btoa(String.fromCharCode(...new TextEncoder().encode($('glossary').value))));
     xhr.setRequestHeader('x-visual-review', $('visual-review').checked ? 'on' : 'off');
+    if (state.config?.providerChoices) {
+      xhr.setRequestHeader('x-asr-provider', $('asr-provider').value);
+      xhr.setRequestHeader('x-translation-provider', $('translation-provider').value);
+      xhr.setRequestHeader('x-provider-fallback', $('provider-fallback').checked ? 'on' : 'off');
+    }
     xhr.upload.onprogress = e => { if (e.lengthComputable) { $('percent').textContent = `${Math.round(e.loaded / e.total * 100)}%`; $('progress').value = e.loaded / e.total * 100; } };
     xhr.onload = () => {
       let body; try { body = JSON.parse(xhr.responseText); } catch { reject(Error('Invalid upload response')); return; }
@@ -288,7 +318,10 @@ $('filter-all').onclick = () => { if (state.project) { state.all = true; render(
 $('filter-pending').onclick = () => { if (state.project) { state.all = false; render(); } };
 $('new-video').onclick = () => {
   if (state.dirty) { notice('unsaved'); return; }
-  reset(); state.file = null; $('file').value = ''; $('file-name').dataset.i18n = 'upload'; $('file-name').textContent = t('upload');
+  reset(); state.file = null;
+  configureProviderOptions(state.config?.providerChoices);
+  $('provider-fallback').checked = true;
+  $('provider-settings').open = false; $('used-models').open = false; $('file').value = ''; $('file-name').dataset.i18n = 'upload'; $('file-name').textContent = t('upload');
   $('upload-panel').hidden = false; $('preview').hidden = true; $('video').removeAttribute('src'); $('video').load();
   if (state.localMedia) { URL.revokeObjectURL(state.localMedia); state.localMedia = null; }
   history.replaceState(null, '', location.pathname); controls(); window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -299,6 +332,7 @@ setInterval(controls, 1000);
 localize(); $('service-state').textContent = t('checking');
 try {
   const config = await api('/config'); state.config = config; state.ready = config.configured;
+  configureProviderOptions(config.providerChoices);
   $('service-state').textContent = t(serviceStateKey(config)); controls();
   await refreshHistory();
   const id = new URLSearchParams(location.search).get('job');

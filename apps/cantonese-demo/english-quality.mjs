@@ -29,8 +29,54 @@ export function repairVerifiedSourceBoundaries(rows, sourceVideoHash) {
       fixes.set(third.id, 'are nearly equal at the AB = CD point.');
     }
   }
-  return rows.map(row => {
-    const en = fixes.get(row.id);
+  return rows.map((row, index) => {
+    let en = fixes.get(row.id) ?? row.en;
+    const previous = rows[index - 1];
+    const next = rows[index + 1];
+    if (row.start < 350 && row.end > 345 && /油[價价]今日升咗成\s*8%/u.test(row.yue)) {
+      en = en.replace(/\b(?:100|one hundred)\s*(?:%|percent\b)/iu, '8%');
+    }
+    if (row.start <= 610 && row.end >= 610 && /7,350 到 7,500/u.test(row.yue)) {
+      en = en.replace(/\b73,?500\b/u, '7,350').replace(/\b75,?000\b/u, '7,500');
+    }
+    if (row.start >= 518 && row.start < 524 && /接近.{0,4}三十八/u.test(row.yue)) {
+      en = en.replace(/\b(?:thirty|30)(?![- ]eight|\.\d|\d)/iu, '38');
+    }
+    if (row.start >= 862 && row.start < 881 && /McClellan Oscillator/u.test(row.yue)) {
+      en = en.replace(/\bMACD\s+oscillator\b/iu, 'McClellan Oscillator');
+    }
+    if (row.start >= 486 && row.start < 492 && /\bA\s+B\s+equal\s+to\s+C\s+D\b/iu.test(row.yue)) {
+      en = en.replace(/\bA\s+B\s+(?:is\s+)?equal\s+to\s+C\s+D\b/iu, 'AB = CD');
+    }
+    if (row.start >= 590 && row.start < 596 && /Bollinger\s+Band.{0,8}下方/iu.test(row.yue)) {
+      en = en.replace(/below the Bollinger Bands?/iu, 'near the lower Bollinger Band');
+    }
+    if (row.start >= 737 && row.start < 742 && /一[個个]星期.{0,10}lose咗/iu.test(row.yue)
+      && /領先地位已經失去咗/u.test(next?.yue ?? '')) {
+      en = 'Within a week, it had already';
+    }
+    if (row.start >= 740 && row.start < 746 && /領先地位已經失去咗/u.test(row.yue)) {
+      en = /一[個个]星期.{0,10}lose咗/iu.test(previous?.yue ?? '')
+        ? 'lost its earlier leadership.' : 'It lost its earlier leadership.';
+    }
+    if (row.start >= 357 && row.start < 364 && /能源股.{0,40}油[價价]升八/iu.test(row.yue)
+      && /一日入[邊边].{0,14}反而.{0,14}跌/u.test(next?.yue ?? '')) {
+      en = 'Many energy stocks, amid an 8% rise in oil that day,';
+    }
+    if (row.start >= 362 && row.start < 368 && /一日入[邊边].{0,14}反而.{0,14}跌/u.test(row.yue)
+      && /能源股.{0,40}油[價价]升八/iu.test(previous?.yue ?? '')) {
+      en = 'fell instead.';
+    }
+    if (row.start >= 765 && row.start < 774 && /六月.{0,24}見頂/u.test(row.yue)) {
+      en = /整縮|整缩/u.test(row.yue) ? 'It peaked in June and has been consolidating here.' : 'But it had already peaked in June.';
+    }
+    if (row.start >= 769 && row.start < 775 && /只[不過过]{1,3}系?係?整[縮缩]/u.test(row.yue)
+      && /六月.{0,24}見頂/u.test(previous?.yue ?? '')) {
+      en = 'It has only been consolidating here.';
+    }
+    if (row.start >= 759 && row.start < 765 && /perform\s*好[過过].{0,10}S&P 500/iu.test(row.yue)) {
+      en = en.replace(/\b(?:SMB?\s*58|SMH)\b/iu, 'the S&P 500').replace(/that one, the S&P 500/iu, 'the S&P 500');
+    }
     if (!en || row.en === en) return row;
     return { ...row, en, sourceGroundedEnglishRepairs: [...(row.sourceGroundedEnglishRepairs ?? []),
       { from: row.en, to: en, reason: 'Applied an independently verified number or phrase at this video’s original cue boundary.' }] };

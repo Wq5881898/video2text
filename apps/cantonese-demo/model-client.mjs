@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { readJson, writeJson } from './pipeline.mjs';
 import { ProviderServiceError, providerIdentity, classifyProviderFailure, assertProviderAvailable, recordProviderFailure, recordProviderSuccess } from './provider-runtime.mjs';
 
+import { runProviderRoute } from './provider-route.mjs';
+
 export const digest = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value)).digest('hex');
 export async function digestFile(file) {
   const hash = createHash('sha256'); for await (const bytes of createReadStream(file)) hash.update(bytes); return hash.digest('hex');
@@ -36,6 +38,8 @@ export async function textTranslationTool(dir, key, config, options) {
   // A resume must not replay a batch whose fallback result is still unknown.
   if (!/^[a-zA-Z0-9_-]+$/u.test(key)) throw Error('Invalid request key');
   const file = path.join(dir, 'requests', `${key}-translation-route.json`);
+  if (config.route) return runProviderRoute(config.route, spec => modelTool(dir, `${key}-provider-${spec.id}`, spec, options),
+    { file: path.join(dir, 'requests', `${key}-provider-route.json`) });
   const saved = await readJson(file);
   const fallback = config.fallback;
   if (!saved) {

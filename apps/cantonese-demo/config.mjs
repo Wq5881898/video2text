@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveAsrTimeout } from './asr-request.mjs';
+import { buildProviderCatalog } from './provider-catalog.mjs';
 
 export function loadConfig(root, env = process.env) {
   const configRoot = env.VIDEO2TEXT_CONFIG_DIR || path.resolve(root, '../../config');
@@ -19,7 +20,7 @@ export function loadConfig(root, env = process.env) {
   } : null;
   const keyFile = env.GLADIA_KEYS_PATH || path.join(configRoot, 'gladia_keys.txt');
   const keys = fs.existsSync(keyFile) ? fs.readFileSync(keyFile, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#')) : [];
-  return {
+  const config = {
     ...(remoteAsr ? { remoteAsr } : {}),
     asr: {
       apiKey: env.MINIMAX_ASR_API_KEY || env.MINIMAX_API_KEY || minimax.api_key || '',
@@ -36,4 +37,5 @@ export function loadConfig(root, env = process.env) {
     },
     ffmpeg: env.FFMPEG_PATH || 'ffmpeg', ffprobe: env.FFPROBE_PATH || 'ffprobe',
   };
+  return { ...config, cantonesProviders: buildProviderCatalog(config, providersPayload.cantones, providersPayload.providers) };
 }

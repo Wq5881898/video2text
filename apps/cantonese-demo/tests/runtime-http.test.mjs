@@ -25,13 +25,18 @@ async function stop(child) {
 test('HTTP upload reaches English SRT with real media tools, only a loopback model, and cached resume', { timeout: 240000 }, async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'cantones-http-'));
   const calls = [], failures = [];
-  let child, broken, fallbackChild, declinePrimary = false;
+  let child, broken, fallbackChild, declinePrimary = false, declineAsr = false;
   const mock = http.createServer(async (req, res) => {
     try {
       const parts = []; for await (const chunk of req) parts.push(chunk);
       res.setHeader('content-type', 'application/json');
       if (req.url === '/speech_to_text') {
-        assert.equal(req.headers.language, 'yue'); calls.push('asr');
+        assert.equal(req.headers.language, 'yue');
+        if (declineAsr) {
+          calls.push('asr-declined'); res.statusCode = 429;
+          res.end(JSON.stringify({ error: { type: 'rate_limit_error' } })); return;
+        }
+        calls.push('asr');
         const multipart = await new Response(Buffer.concat(parts), { headers: { 'content-type': req.headers['content-type'] } }).formData();
         const audio = multipart.get('file');
         assert.equal(audio.type, 'audio/mpeg'); assert.equal(audio.name, 'chunk-0.mp3');
@@ -42,6 +47,21 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
         assert.equal(probe.streams[0].channels, 1); assert.equal(Number(probe.streams[0].sample_rate), 16000);
         assert.ok(Math.abs(Number(probe.format.duration) - 2) < .25);
         res.end(JSON.stringify({ text: '今日市場上升。', segments: [{ start: .1, end: 1.5, text: '今日市場上升。' }] })); return;
+      }
+      if (req.url === '/v1/transcription-jobs') {
+        assert.equal(req.headers.authorization, 'Bearer synthetic-nano-key');
+        assert.ok(req.headers['idempotency-key']); calls.push('nano-asr');
+        const multipart = await new Response(Buffer.concat(parts), { headers: { 'content-type': req.headers['content-type'] } }).formData();
+        assert.equal(multipart.get('model'), 'funasr-nano'); assert.equal(multipart.get('file').name, 'chunk-0.mp3');
+        res.statusCode = 202;
+        res.end(JSON.stringify({ poll: '/v1/transcription-jobs/test', result_url: '/v1/transcription-jobs/test/result' })); return;
+      }
+      if (req.url === '/v1/transcription-jobs/test') {
+        res.end(JSON.stringify({ status: 'completed' })); return;
+      }
+      if (req.url === '/v1/transcription-jobs/test/result') {
+        res.end(JSON.stringify({ text: '今日市場上升。', duration: 2, timestamp_level: 'segment', alignment_status: 'coarse',
+          metadata: { asr_passes: 1 }, segments: [{ start: .1, end: 1.5, text: '今日市場上升。' }] })); return;
       }
       if (req.url === '/v1/responses') {
         assert.equal(req.headers.authorization, 'Bearer synthetic-fallback-key');
@@ -139,7 +159,7 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     const download = await fetch(app.origin + '/cantones/api/jobs/' + id + '/export');
     assert.equal(download.status, 200); const srt = await download.text();
     assert.match(srt, /The market rose today\./); assert.match(srt, /00:00:00,100 --> 00:00:01,500/);
-    const asrIntent = JSON.parse(await fs.readFile(path.join(app.data, id, 'requests/asr-0-0-intent.json'), 'utf8'));
+    const asrIntent = JSON.parse(await fs.readFile(path.join(app.data, id, 'requests/asr-minimax-0-0-intent.json'), 'utf8'));
     assert.equal(asrIntent.timeoutMs, 480000);
     const checkpoint = JSON.parse(await fs.readFile(path.join(app.data, id, 'workflow-checkpoint.json'), 'utf8'));
     assert.equal(checkpoint.media.asrUpload, 'mp3-64k-mono16k-v1');
@@ -237,7 +257,10 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.equal(fastSrt.status, 200);
     assert.equal(await fastSrt.text(), srt);
     await fs.writeFile(path.join(configDir, 'providers.json'), JSON.stringify({
-      providers: { responses: { endpoint: mockOrigin + '/v1/responses', model: 'test-responses', api_key: 'synthetic-fallback-key' } },
+      providers: {
+        responses: { endpoint: mockOrigin + '/v1/responses', model: 'test-responses', api_key: 'synthetic-fallback-key' },
+        funasr: { endpoint: mockOrigin, api_key: 'synthetic-nano-key', expires_at: '2099-01-01T00:00:00Z' },
+      },
     }));
     declinePrimary = true;
     const fallbackApp = await start(); fallbackChild = fallbackApp.proc;
@@ -270,6 +293,39 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.equal(alternateSrt.status, 200);
     assert.equal(await alternateSrt.text(), srt);
     assert.deepEqual(calls.slice(fallbackBefore), ['primary-declined', 'responses:submit_service_check', 'asr', 'responses:submit_english']);
+    assert.equal(fallbackApp.config.recognitionModel, 'asr-1.0');
+    assert.deepEqual(fallbackApp.config.providerChoices.recognition.options.map(choice => choice.id), ['minimax', 'funasr']);
+    assert.deepEqual(fallbackApp.config.providerChoices.translation.options.map(choice => choice.id), ['minimax', 'chatgpt']);
+    assert.doesNotMatch(JSON.stringify(fallbackApp.config), /synthetic-/u);
+    declineAsr = true;
+    async function runWith(headers, expectedCalls) {
+      const before = calls.length;
+      const uploaded = await fetch(fallbackApp.origin + '/cantones/api/jobs', { method: 'POST', headers: {
+        'content-type': 'application/octet-stream', 'x-filename': 'Route.mp4', 'x-workflow-profile': 'cantones', ...headers,
+      }, body: await fs.readFile(video) });
+      assert.equal(uploaded.status, 201);
+      const { id } = await uploaded.json();
+      const jobUrl = fallbackApp.origin + '/cantones/api/jobs/' + id;
+      let status;
+      const deadline = Date.now() + 90000;
+      while (Date.now() < deadline) {
+        status = await (await fetch(jobUrl)).json();
+        if (!status.running) break;
+        await pause(50);
+      }
+      assert.equal(status.stage, 'done', status.message);
+      const packet = await (await fetch(jobUrl + '/result')).json();
+      assert.deepEqual(packet.review.models.recognitionUsed, ['funasr-nano']);
+      assert.deepEqual(packet.review.models.translationUsed, ['test-responses']);
+      assert.equal(await (await fetch(jobUrl + '/export')).text(), srt);
+      assert.deepEqual(calls.slice(before), expectedCalls);
+    }
+    await runWith({}, ['asr-declined', 'nano-asr', 'responses:submit_english']);
+    await runWith({ 'x-asr-provider': 'funasr', 'x-translation-provider': 'chatgpt', 'x-provider-fallback': 'off' }, ['nano-asr', 'responses:submit_english']);
+    const invalid = await fetch(fallbackApp.origin + '/cantones/api/jobs', { method: 'POST', headers: {
+      'content-type': 'application/octet-stream', 'x-filename': 'Route.mp4', 'x-workflow-profile': 'cantones', 'x-asr-provider': 'unknown',
+    }, body: await fs.readFile(video) });
+    assert.equal(invalid.status, 400);
     await fs.writeFile(path.join(app.data,id,clipName),'changed evidence');
     const tampered=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=${evidenceId}&variant=normal`);assert.equal(tampered.status,400);
     const traversal=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=..%2Fsource&variant=normal`);assert.equal(traversal.status,400);

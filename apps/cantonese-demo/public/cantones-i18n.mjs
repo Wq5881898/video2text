@@ -2,6 +2,7 @@ export const COPY = {
   'zh-Hant': {
     title: '粵語影片，英文字幕。', brand: '粵語字幕', back: '返回語音轉字幕', intro: '上傳原影片，自動轉寫、核對術語及畫面，產生英文字幕。',
     upload: '拖入影片或音訊', choose: '或按一下選擇檔案', limits: '支援 MP4、MOV、MKV、WebM、MP3、WAV、FLAC 等格式', start: '產生英文字幕',
+    providerSettings: '進階設定', recognitionProvider: '粵語轉寫', translationProvider: '英文翻譯', autoFallback: '服務不可用時自動切換', usedModels: '使用的模型',
     glossary: '專有名稱或固定譯法（選填）', glossaryHint: '例如：公司名稱、指數代碼，以及你希望沿用的英文譯法', optional: '補充術語',
     history: '最近的影片', pickHistory: '開啟先前的工作', flow1: '擷取音軌', flow2: '粵語轉寫', flow3: '詞庫與畫面核對', flow4: '英文翻譯與複核', fastFlow4: '英文翻譯',
     ready: '可以開始', unconfigured: '服務尚未配置', checking: '正在檢查服務…',
@@ -36,6 +37,7 @@ export const COPY = {
   en: {
     title: 'Cantonese video. English subtitles.', brand: 'Cantonese subtitles', back: 'Back to speech-to-text', intro: 'Upload your original video. We transcribe Cantonese, check terms against video frames, and create English subtitles.',
     upload: 'Drop a video or audio file', choose: 'or click to choose a file', limits: 'Supports MP4, MOV, MKV, WebM, MP3, WAV, FLAC and more', start: 'Create English subtitles',
+    providerSettings: 'Advanced settings', recognitionProvider: 'Cantonese transcription', translationProvider: 'English translation', autoFallback: 'Switch automatically when a service is unavailable', usedModels: 'Models used',
     glossary: 'Names or preferred translations (optional)', glossaryHint: 'Company names, index tickers, or English terms you want to keep', optional: 'Add terminology',
     history: 'Recent videos', pickHistory: 'Open an earlier job', flow1: 'Extract audio', flow2: 'Transcribe Cantonese', flow3: 'Check terms and frames', flow4: 'Translate and review English', fastFlow4: 'Translate English',
     ready: 'Ready to start', unconfigured: 'Service not configured', checking: 'Checking service…',
