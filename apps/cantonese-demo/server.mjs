@@ -69,7 +69,9 @@ async function startJob(id, phase = 'source', options = {}) {
   } catch (error) { running.delete(id); throw error; }
   const work = (async () => {
     if (job.workflowVersion) {
-      const check = await preflight(config, { source: phase !== 'translation', mediaTools: toolsReady.every(Boolean) });
+      const allowTextFallback = job.profile === CANTONES_PROFILE && (job.visualReview === false || phase === 'translation');
+      const check = await preflight(config, { source: phase !== 'translation', fast: job.profile === CANTONES_PROFILE && job.visualReview === false,
+        allowTextFallback, mediaTools: toolsReady.every(Boolean) });
       await writeJson(path.join(dir, 'preflight-latest.json'), check);
     }
     if (job.profile === CANTONES_PROFILE) return runCantones(dir, config, update, options);
@@ -121,12 +123,15 @@ const server = http.createServer(async (req, res) => {
       if (rest !== '/') url.pathname = rest;
     }
     if (req.method === 'GET' && url.pathname === '/api/config') {
-      send(res, 200, { configured: Boolean(config.asr.apiKey && config.translation.apiKey && toolsReady.every(Boolean)), asr: Boolean(config.asr.apiKey), recognitionModel: config.asr.model, workflowVersion: WORKFLOW_VERSION, gladia: Boolean(config.gladiaKey), translation: Boolean(config.translation.apiKey), mediaTools: toolsReady.every(Boolean), mediaStatus: publicMediaStatus(mediaStatus), translationModel: config.translation.model, services: await inspectServices(config), ...MEDIA_UPLOAD_LIMITS }); return;
+      const asr = config.remoteAsr ?? config.asr;
+      send(res, 200, { configured: Boolean(asr.apiKey && config.translation.apiKey && toolsReady.every(Boolean)), asr: Boolean(asr.apiKey), recognitionModel: asr.model, workflowVersion: WORKFLOW_VERSION, gladia: Boolean(config.gladiaKey), translation: Boolean(config.translation.apiKey), mediaTools: toolsReady.every(Boolean), mediaStatus: publicMediaStatus(mediaStatus), translationModel: config.translation.model, services: await inspectServices(config), ...MEDIA_UPLOAD_LIMITS }); return;
     }
     if (req.method === 'POST' && url.pathname === '/api/preflight') {
       if (running.size) throw new Error('已有任务正在运行，请等待完成');
       const body = await readBody(req);
-      send(res, 200, await preflight(config, { source: body.phase !== 'translation', mediaTools: toolsReady.every(Boolean) })); return;
+      const allowTextFallback = body.profile === 'cantones' && (body.visualReview === false || body.phase === 'translation');
+      send(res, 200, await preflight(config, { source: body.phase !== 'translation', fast: body.profile === 'cantones' && body.visualReview === false,
+        allowTextFallback, mediaTools: toolsReady.every(Boolean) })); return;
     }
     if (req.method === 'GET' && url.pathname === '/api/jobs') {
       await fs.mkdir(DATA, { recursive: true });
@@ -141,10 +146,7 @@ const server = http.createServer(async (req, res) => {
       send(res, 200, { jobs: jobs.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 20) }); return;
     }
     if (req.method === 'POST' && url.pathname === '/api/jobs') {
-      if (!config.asr.apiKey || !config.translation.apiKey || !toolsReady.every(Boolean)) throw new Error('真实处理尚未配置完成，请查看 demo README；可先体验界面示例');
       if (running.size) throw new Error('已有任务正在运行，请等待完成');
-      validatePreflightConfig(config, { mediaTools: toolsReady.every(Boolean) });
-      await assertServiceAvailability(config);
       if (req.headers['content-type'] !== 'application/octet-stream') throw new Error('请上传媒体文件');
       const filename = path.basename(decodeURIComponent(String(req.headers['x-filename'] || 'video.mp4'))).slice(0, 180);
       const ext = path.extname(filename).toLowerCase();
@@ -157,6 +159,9 @@ const server = http.createServer(async (req, res) => {
       const visualReview = req.headers['x-visual-review'] ?? 'off';
       if (!['off', 'on'].includes(visualReview)) throw Error('Invalid visual review setting');
       if (process.env.CANTONES_ONLY === '1' && !profile) throw new Error('Choose the Cantonese workflow');
+      const fast = profile === CANTONES_PROFILE && visualReview === 'off';
+      validatePreflightConfig(config, { fast, mediaTools: toolsReady.every(Boolean) });
+      await assertServiceAvailability(config, { fast, allowTextFallback: fast });
       const id = randomUUID(); const dir = jobDir(id);
       // Reserve the single worker while a file is uploading as well.
       running.add(id);

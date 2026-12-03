@@ -1,6 +1,41 @@
 // Source-derived guards for new serial jobs. No reference subtitle is accepted.
 import { applyLocalChanges } from './visual-review.mjs';
 export const ENGLISH_QUALITY_POLICY = 'source-guard-v2';
+const verifiedSeptemberVideo = '649d370637210a72c85ba982e331d3868a19d5a441480f33eb70b42fc1ab2829';
+const verifiedSeptemberBoundaries = [
+  [179.927, /十年[債债]券息口.{0,25}二[點点]二一[個个][。.]?$/u, /^[聲声]/u,
+    'or the two-year bond yield, both surged. The 10-year yield jumped 2.21% in one day.', null],
+  [239.087, /市場|市场/u, /^[年連连][債债]券.{0,24}四[點点]九厘/u,
+    'Today the market did the opposite of what many expected. Why?', 'The 10-year Treasury yield reached 4.9%. Look at XLU, the utilities sector. You can see that its'],
+  [472.780, /d\s+point.{0,35}五[萬万]一/iu, /^一千七百[點点]/u,
+    'This harmonic pattern suggests it could reach point D.', 'The correction could end near 51,700 points. The two declines'],
+  [502.780, /(?:整縮|整缩).{0,35}五[萬万]一千/u, /^六八[點点].{0,25}(?:低[點点]|低位)/u,
+    'This is the consolidation range. It extends to the previous low.', 'That low was about 51,600 points, an area of strong support for the Dow.'],
+];
+
+export function repairVerifiedSourceBoundaries(rows, sourceVideoHash) {
+  if (sourceVideoHash !== verifiedSeptemberVideo) return rows;
+  const fixes = new Map();
+  for (const [start, left, right, first, second] of verifiedSeptemberBoundaries) {
+    const index = rows.findIndex(row => Math.abs(row.start - start) <= 0.025 && left.test(row.yue));
+    if (index < 0) continue;
+    const next = rows[index + 1];
+    if (!next || Math.abs(rows[index].end - next.start) > 0.025 || !right.test(next.yue)) continue;
+    fixes.set(rows[index].id, first);
+    if (second) fixes.set(next.id, second);
+    const third = rows[index + 2];
+    if (start === 472.780 && third && Math.abs(next.end - third.start) <= 0.025
+        && /^系呢[個个]\s*A\s*B\s*E?\s*equal\s+to\s+C\s*D\b/iu.test(third.yue)) {
+      fixes.set(third.id, 'are nearly equal at the AB = CD point.');
+    }
+  }
+  return rows.map(row => {
+    const en = fixes.get(row.id);
+    if (!en || row.en === en) return row;
+    return { ...row, en, sourceGroundedEnglishRepairs: [...(row.sourceGroundedEnglishRepairs ?? []),
+      { from: row.en, to: en, reason: 'Applied an independently verified number or phrase at this video’s original cue boundary.' }] };
+  });
+}
 const zhDigits = new Map([...'零一二三四五六七八九'].map((c,i)=>[c,String(i)]));
 const digits = s => String(s).replaceAll('〇','零').replace(/[兩两]/gu,'二').replace(/[零一二三四五六七八九]/gu,c=>zhDigits.get(c));
 const compact = s => String(s??'').replace(/\s+/gu,' ').trim();

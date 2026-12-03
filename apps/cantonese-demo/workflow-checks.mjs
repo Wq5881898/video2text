@@ -5,12 +5,12 @@ import {planEvidenceReviews,EVIDENCE_REVIEW_POLICY} from './evidence-review.mjs'
 
 export const WORKFLOW_VERSION = 'minimax-yue-review-v2.1';
 export const sourceHash = rows => digest(rows.map(({ id, start, end, yue }) => ({ id, start, end, yue })));
-export function generalLexicon(lexicon) {
+export function generalLexicon(lexicon, { fast = false } = {}) {
   // Source-dependent numeric evidence must never become a global correction.
   return { version: `${lexicon.version}.general`, purpose: lexicon.purpose,
     precisionPolicy: { allowEvidenceBackedPrecision: false, conditions: lexicon.precisionPolicy?.conditions ?? [] },
     protectedTerms: lexicon.protectedTerms, reviewGuidance: lexicon.reviewGuidance ?? [],
-    rules: lexicon.rules.filter(rule => !rule.documentSpecific && !rule.rowIds).map(({ source: _source, ...rule }) => rule), documentCorrections: [] };
+    rules: lexicon.rules.filter(rule => !rule.documentSpecific && !rule.rowIds && (fast || !rule.fastOnly)).map(({ source: _source, ...rule }) => rule), documentCorrections: [] };
 }
 export function reviewTriggers(rows, lexicon, {evidencePolicy}={}) {
   if(evidencePolicy===EVIDENCE_REVIEW_POLICY)return planEvidenceReviews(rows,generalLexicon(lexicon));

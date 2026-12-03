@@ -10,7 +10,7 @@ function failureReason(error) {
 
 // Startup, operator diagnostics and tests use the same executable checks.
 // Only stable reason codes are exposed by the public configuration endpoint.
-export async function inspectMediaTools(config, { run = runProcess, timeout = 10000 } = {}) {
+export async function inspectMediaTools(config, { run = runProcess, timeout = 30000 } = {}) {
   return Object.fromEntries(await Promise.all(['ffmpeg', 'ffprobe'].map(async name => {
     try {
       const output = await run(config[name], ['-version'], timeout);

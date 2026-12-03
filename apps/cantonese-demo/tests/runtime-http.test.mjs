@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { runProcess } from '../pipeline.mjs';
+import { recordedRequest } from '../model-client.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -24,7 +25,7 @@ async function stop(child) {
 test('HTTP upload reaches English SRT with real media tools, only a loopback model, and cached resume', { timeout: 240000 }, async () => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'cantones-http-'));
   const calls = [], failures = [];
-  let child, broken;
+  let child, broken, fallbackChild, declinePrimary = false;
   const mock = http.createServer(async (req, res) => {
     try {
       const parts = []; for await (const chunk of req) parts.push(chunk);
@@ -42,7 +43,37 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
         assert.ok(Math.abs(Number(probe.format.duration) - 2) < .25);
         res.end(JSON.stringify({ text: '今日市場上升。', segments: [{ start: .1, end: 1.5, text: '今日市場上升。' }] })); return;
       }
+      if (req.url === '/v1/responses') {
+        assert.equal(req.headers.authorization, 'Bearer synthetic-fallback-key');
+        const body = JSON.parse(Buffer.concat(parts).toString());
+        assert.equal(body.model, 'test-responses');
+        assert.equal(body.store, false);
+        assert.equal(body.stream, true);
+        assert.equal(req.headers.accept, 'text/event-stream');
+        const tool = body.tools[0].name;
+        calls.push('responses:' + tool);
+        const input = JSON.parse(body.input);
+        let payload;
+        if (tool === 'submit_service_check') payload = { ok: true };
+        else {
+          assert.equal(tool, 'submit_english');
+          payload = { translations: input.targetRows.map(row => ({ id: row.id, en: 'The market rose today.' })) };
+        }
+        res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+        res.write('event: response.created\ndata: {"type":"response.created"}\n\n');
+        const completed = { type: 'response.completed', response: { status: 'completed', output: [
+          { type: 'function_call', name: tool, arguments: JSON.stringify(payload) },
+        ] } };
+        res.end(`event: response.completed\ndata: ${JSON.stringify(completed)}\n\n`);
+        return;
+      }
       assert.equal(req.url, '/anthropic/v1/messages');
+      if (declinePrimary) {
+        calls.push('primary-declined');
+        res.statusCode = 429;
+        res.end(JSON.stringify({ error: { type: 'rate_limit_error' } }));
+        return;
+      }
       const body = JSON.parse(Buffer.concat(parts).toString()), tool = body.tools[0].name;
       const input = JSON.parse(body.messages[0].content[0].text); calls.push(tool);
       let payload;
@@ -124,7 +155,8 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     const sourceRules=JSON.parse(await fs.readFile(path.join(app.data,id,'lexicon-snapshot.json'),'utf8'));
     const translationRules=JSON.parse(await fs.readFile(path.join(app.data,id,'cantones-rules-snapshot.json'),'utf8'));
     assert.equal(translationRules.paragraphGuardPolicy,undefined,'Candidate paragraph guard must not become the web default');
-    assert.equal(sourceRules.version,'2026-11-27.1.general');
+    const shippedLexicon = JSON.parse(await fs.readFile(path.join(root, 'financial-error-lexicon.json'), 'utf8'));
+    assert.equal(sourceRules.version, `${shippedLexicon.version}.general`);
     assert.ok(sourceRules.reviewGuidance.some(g=>g.id==='chart-quantity-scale'));
     assert.equal(translationRules.rules.version,'2026-10-28.general.2');
     const before = calls.length;
@@ -204,6 +236,40 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     const fastSrt = await fetch(app.origin + '/cantones/api/jobs/' + fastId + '/export');
     assert.equal(fastSrt.status, 200);
     assert.equal(await fastSrt.text(), srt);
+    await fs.writeFile(path.join(configDir, 'providers.json'), JSON.stringify({
+      providers: { responses: { endpoint: mockOrigin + '/v1/responses', model: 'test-responses', api_key: 'synthetic-fallback-key' } },
+    }));
+    declinePrimary = true;
+    const fallbackApp = await start(); fallbackChild = fallbackApp.proc;
+    const fallbackBefore = calls.length;
+    const probe = visualReview => fetch(fallbackApp.origin + '/cantones/api/preflight', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ profile: 'cantones', visualReview }),
+    });
+    const visualProbe = await probe(true);
+    assert.equal(visualProbe.status, 503);
+    assert.equal((await visualProbe.json()).errorCode, 'PROVIDER_RATE_LIMIT');
+    const textProbe = await probe(false);
+    assert.equal(textProbe.status, 200);
+    assert.equal((await textProbe.json()).model, 'test-responses');
+    const alternate = await fetch(fallbackApp.origin + '/cantones/api/jobs', { method: 'POST', headers: {
+      'content-type': 'application/octet-stream', 'x-filename': 'Fallback.mp4', 'x-workflow-profile': 'cantones',
+    }, body: await fs.readFile(video) });
+    assert.equal(alternate.status, 201);
+    const { id: fallbackId } = await alternate.json();
+    let fallbackState;
+    const fallbackDeadline = Date.now() + 90000;
+    while (Date.now() < fallbackDeadline) {
+      fallbackState = await (await fetch(fallbackApp.origin + '/cantones/api/jobs/' + fallbackId)).json();
+      if (!fallbackState.running) break;
+      await pause(50);
+    }
+    assert.equal(fallbackState.stage, 'done', fallbackState.message);
+    const alternateResult = await (await fetch(fallbackApp.origin + '/cantones/api/jobs/' + fallbackId + '/result')).json();
+    assert.deepEqual(alternateResult.review.models.translationUsed, ['test-responses']);
+    const alternateSrt = await fetch(fallbackApp.origin + '/cantones/api/jobs/' + fallbackId + '/export');
+    assert.equal(alternateSrt.status, 200);
+    assert.equal(await alternateSrt.text(), srt);
+    assert.deepEqual(calls.slice(fallbackBefore), ['primary-declined', 'responses:submit_service_check', 'asr', 'responses:submit_english']);
     await fs.writeFile(path.join(app.data,id,clipName),'changed evidence');
     const tampered=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=${evidenceId}&variant=normal`);assert.equal(tampered.status,400);
     const traversal=await fetch(app.origin+`/cantones/api/jobs/${id}/audio-evidence?id=..%2Fsource&variant=normal`);assert.equal(traversal.status,400);
@@ -220,7 +286,29 @@ test('HTTP upload reaches English SRT with real media tools, only a loopback mod
     assert.equal(failed.config.configured, false); assert.equal(failed.config.mediaStatus.ffprobe.reason, 'not-found');
     assert.ok(!JSON.stringify(failed.config).includes(folder));
   } finally {
-    await stop(child); await stop(broken); await new Promise(resolve => mock.close(resolve));
+    await stop(child); await stop(broken); await stop(fallbackChild); await new Promise(resolve => mock.close(resolve));
+    if (path.dirname(path.resolve(folder)) !== path.resolve(os.tmpdir())) throw Error('Refusing cleanup outside the temporary directory');
+    await fs.rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('a disconnected Responses stream does not become a completed request or trigger replay', async () => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'cantones-stream-'));
+  let calls = 0;
+  try {
+    const options = {
+      url: 'https://gateway.invalid/v1/responses', apiKey: 'synthetic-test-key', body: { model: 'test-responses' },
+      responsesStream: true, runtime: { healthDir: path.join(folder, 'health') },
+      fetchImpl: async () => {
+        calls++;
+        return new Response('data: {"type":"response.created"}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+      },
+    };
+    await assert.rejects(recordedRequest(folder, 'lost', options), /结果未知/u);
+    await assert.rejects(fs.access(path.join(folder, 'requests', 'lost-0-response.json')), { code: 'ENOENT' });
+    await assert.rejects(recordedRequest(folder, 'lost', options), /结果未知/u);
+    assert.equal(calls, 1);
+  } finally {
     if (path.dirname(path.resolve(folder)) !== path.resolve(os.tmpdir())) throw Error('Refusing cleanup outside the temporary directory');
     await fs.rm(folder, { recursive: true, force: true });
   }

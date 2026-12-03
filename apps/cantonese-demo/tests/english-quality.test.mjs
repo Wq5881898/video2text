@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { sourceQualityFacts, validateQualityDraft, repairSourceGroundedEnglish, qualitySourceIssues, ENGLISH_QUALITY_POLICY } from '../english-quality.mjs';
+import { sourceQualityFacts, validateQualityDraft, repairSourceGroundedEnglish, repairVerifiedSourceBoundaries, qualitySourceIssues, ENGLISH_QUALITY_POLICY } from '../english-quality.mjs';
 import { applyEnglishReview, quarantineEnglishReview, runCantones, CANTONES_PROFILE } from '../cantones-workflow.mjs';
 import { applyConfirmedTerminology } from '../terminology-review.mjs';
 import { sourceHash } from '../workflow-checks.mjs';
@@ -11,6 +11,23 @@ import { digest } from '../model-client.mjs';
 import { criticalTranslationIssues } from '../translation-critical-checks.mjs';
 const row=(id,yue,en='',i=0)=>({id,yue,en,start:i*4,end:i*4+3.5,zh:'',reviewed:false,stale:false});
 const patch=(id,from,to,sourceQuote)=>({id,from,to,sourceQuote,reason:'Restore source-aligned clause'});
+
+test('verified numbers split across cues are corrected only for the matching video and source text', () => {
+  const hash = '649d370637210a72c85ba982e331d3868a19d5a441480f33eb70b42fc1ab2829';
+  const rows = [
+    { id: 'a', start: 179.927, end: 187.427, yue: '兩年債券息口都升。我哋講緊十年債券息口，一日内暴升咗成二点二一个。', en: 'The yield rose by 2.2 in a day.' },
+    { id: 'b', start: 187.427, end: 188.677, yue: '声咁多啊。', en: 'That is a lot.' },
+    { id: 'c', start: 502.780, end: 510.280, yue: '咁整缩去到呢一个位置，五万一千。', en: 'The range reaches 51,' },
+    { id: 'd', start: 510.280, end: 517.780, yue: '六八点啦，系佢上次嘅低点啦。', en: '068 points.' },
+  ];
+  const repaired = repairVerifiedSourceBoundaries(rows, hash);
+  assert.match(repaired[0].en, /2\.21%/u);
+  assert.match(repaired[3].en, /51,600 points/u);
+  assert.doesNotMatch(repaired[2].en, /51,/u);
+  assert.deepEqual(repaired.map(({ id, start, end, yue }) => ({ id, start, end, yue })), rows.map(({ id, start, end, yue }) => ({ id, start, end, yue })));
+  assert.deepEqual(repairVerifiedSourceBoundaries(rows, 'another-video'), rows);
+  assert.equal(repairVerifiedSourceBoundaries([{ ...rows[2], end: 510 }, rows[3]], hash)[1].en, rows[3].en);
+});
 
 test('annual yields are derived from source numerals, not a reference or plot, and monthly amounts are excluded',()=>{
   const rows=[row('a','十年債券息口由四厘去到四厘七三二。'),row('b','回到三點九厘八二，跌破三點八厘息口。')];

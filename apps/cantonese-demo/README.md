@@ -1,11 +1,9 @@
 # Cantonese video to English subtitles
 
-The simple entry is `/cantones`, with Traditional Chinese and English UI. It
-extracts the original audio using FFmpeg, transcribes Cantonese with MiniMax ASR,
-checks recurring errors and contemporaneous video frames using MiniMax-M3,
-translates the approved source to English, and reviews the translation. Genuine
-source questions pause processing for targeted confirmation. Missing visual
-evidence alone does not prove a transcription error.
+The entry is `/cantones`, with Traditional Chinese and English UI. Fast mode on
+218 extracts the audio using FFmpeg, sends audio chunks to remote single-pass
+FunASR, corrects confirmed terms and translates the Cantonese to English.
+The optional frame review uses MiniMax and can pause for source confirmation.
 
 Download produces an English SRT with the original media basename. The result is
 an editable automatic draft. Model review does not replace human quality review
@@ -28,6 +26,13 @@ come from `providers.json` (`providers.minimax.api_key`, `base_url`, `model`),
 legacy `minimax.json`, or `MINIMAX_API_KEY`, `MINIMAX_BASE_URL`, `MINIMAX_MODEL`.
 ASR supports the separate `MINIMAX_ASR_API_KEY`, `MINIMAX_ASR_ENDPOINT` and
 `MINIMAX_ASR_MODEL` overrides. Defaults are `asr-1.0` and `MiniMax-M3`.
+For remote FunASR in fast mode, configure `providers.funasr` in the private
+`providers.json` with `api_key`, `endpoint` set to `https://rzapi.151077.xyz`,
+and an ISO 8601 `expires_at` value. New jobs record the ASR provider in their
+checkpoint and require a single-pass result with timed text.
+Fast translation can use the configured `providers.responses` fallback on
+supported MiniMax failures. The fallback takes `api_key`, `endpoint` ending
+in `/v1/responses`, and `model`.
 Image review uses the MiniMax Messages image/tool interface; an arbitrary chat
 completion endpoint is not an equivalent replacement. No current chat-session
 model is represented as a callable translation API.

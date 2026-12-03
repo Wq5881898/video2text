@@ -118,6 +118,8 @@ test('preflight deduplicates concurrent probes, caches success and invalidates o
   const both = await Promise.all([preflight(config, options), preflight(config, options)]);
   assert.equal(both[0].ok, true); assert.equal(calls, 1);
   assert.equal(both[0].asr, 'configuration-only'); assert.equal(both[0].visualVerified, false);
+  const translationOnly = await preflight(config, { ...options, source: false, mediaTools: false });
+  assert.equal(translationOnly.asr, 'not-needed'); assert.equal(calls, 1);
   assert.equal((await preflight(config, options)).cached, true); assert.equal(calls, 1);
   advance(300_001); await preflight(config, options); assert.equal(calls, 2);
   await preflight({ ...config, translation: { ...config.translation, apiKey: 'changed-key' } }, options); assert.equal(calls, 3);

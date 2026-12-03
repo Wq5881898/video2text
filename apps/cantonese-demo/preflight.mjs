@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { modelTool, messagesEndpoint } from './model-client.mjs';
+import { canFallbackTranslation, modelTool, modelEndpoint, messagesEndpoint } from './model-client.mjs';
 import { assertProviderAvailable, providerHealth, providerIdentity, recordPreflightSuccess } from './provider-runtime.mjs';
 
 const pending = new Map();
@@ -19,16 +19,21 @@ function endpoint(value, label) {
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error(label + '地址格式无效');
   return url.href;
 }
-export function validatePreflightConfig(config, { source = true, mediaTools = true } = {}) {
-  if (!mediaTools) throw new Error('FFmpeg / FFprobe 尚不可用，请先安装或配置路径');
+export function validatePreflightConfig(config, { source = true, mediaTools = true, fast = false } = {}) {
+  if (source && !mediaTools) throw new Error('FFmpeg / FFprobe 尚不可用，请先安装或配置路径');
   if (!config.translation?.apiKey?.trim() || !config.translation?.model?.trim()) throw new Error('审校／翻译 Key 或模型名称未配置');
   endpoint(config.translation.baseUrl, '审校／翻译');
   if (source) {
-    if (!config.asr?.apiKey?.trim() || !config.asr?.model?.trim()) throw new Error('ASR Key 或模型名称未配置');
-    endpoint(config.asr.endpoint, 'ASR');
+    const asr = (fast && config.remoteAsr) || config.asr;
+    if (!asr?.apiKey?.trim() || !asr?.model?.trim()) throw new Error('ASR Key 或模型名称未配置');
+    endpoint(asr.endpoint, 'ASR');
+    if (fast && config.remoteAsr && (!Number.isFinite(Date.parse(asr.expiresAt)) || Date.parse(asr.expiresAt) <= Date.now())) {
+      throw new Error('FunASR API key has expired');
+    }
   }
 }
 export async function inspectServices(config, runtime = {}) {
+  const asr = config.remoteAsr ?? config.asr;
   const inspect = async (url, spec) => {
     if (!spec?.apiKey || !spec?.model || !url) return { kind: 'unconfigured', blocked: false };
     const state = await providerHealth(providerIdentity({ url, model: spec.model, apiKey: spec.apiKey }), runtime);
@@ -36,21 +41,40 @@ export async function inspectServices(config, runtime = {}) {
   };
   return {
     translation: await inspect(config.translation?.baseUrl ? messagesEndpoint(config.translation.baseUrl) : null, config.translation),
-    asr: await inspect(config.asr?.endpoint, config.asr),
+    asr: await inspect(asr?.endpoint, asr),
   };
 }
-export async function assertServiceAvailability(config, { source = true, ...runtime } = {}) {
-  await assertProviderAvailable(providerIdentity({ url: messagesEndpoint(config.translation.baseUrl), model: config.translation.model, apiKey: config.translation.apiKey }), runtime);
-  if (source) await assertProviderAvailable(providerIdentity({ url: config.asr.endpoint, model: config.asr.model, apiKey: config.asr.apiKey }), runtime);
+function translationIdentity(spec) {
+  return providerIdentity({ url: modelEndpoint(spec), model: spec.model, apiKey: spec.apiKey });
 }
-export async function preflight(config, { source = true, mediaTools = true, healthDir, now, fetchImpl } = {}) {
-  validatePreflightConfig(config, { source, mediaTools });
+
+async function checkTranslation(spec, allowTextFallback, check) {
+  try { return await check(spec); }
+  catch (error) {
+    if (!allowTextFallback || !canFallbackTranslation(error, spec.fallback)) throw error;
+    return check(spec.fallback);
+  }
+}
+
+export async function assertServiceAvailability(config, { source = true, fast = false, allowTextFallback = false, ...runtime } = {}) {
+  await checkTranslation(config.translation, allowTextFallback, spec => assertProviderAvailable(translationIdentity(spec), runtime));
+  const asr = (fast && config.remoteAsr) || config.asr;
+  if (source) await assertProviderAvailable(providerIdentity({ url: asr.endpoint, model: asr.model, apiKey: asr.apiKey }), runtime);
+}
+export async function preflight(config, { source = true, fast = false, allowTextFallback = false, mediaTools = true, healthDir, now, fetchImpl } = {}) {
+  validatePreflightConfig(config, { source, mediaTools, fast });
   const runtime = { healthDir, now };
-  await assertServiceAvailability(config, { source, ...runtime });
-  const identity = providerIdentity({ url: messagesEndpoint(config.translation.baseUrl), model: config.translation.model, apiKey: config.translation.apiKey });
+  await assertServiceAvailability(config, { source, fast, allowTextFallback, ...runtime });
+  return checkTranslation(config.translation, allowTextFallback, spec => probeTranslation(spec, { source, fetchImpl, runtime }));
+}
+
+async function probeTranslation(spec, { source, fetchImpl, runtime }) {
+  const { healthDir, now } = runtime;
+  const identity = translationIdentity(spec);
+  await assertProviderAvailable(identity, runtime);
   const state = await providerHealth(identity, runtime);
   const report = cached => ({
-    ok: true, model: config.translation.model, cached,
+    ok: true, model: spec.model, cached,
     checkedAt: cached ? state.checkedAt : new Date(now?.() ?? Date.now()).toISOString(),
     textToolsVerified: true, visualVerified: false,
     asr: source ? 'configuration-only' : 'not-needed',
@@ -65,9 +89,9 @@ export async function preflight(config, { source = true, mediaTools = true, heal
     // explicit check uses a new ledger without replaying any subtitle/audio.
     const dir = healthDir ?? (process.env.CANTONES_DATA_DIR ? path.join(process.env.CANTONES_DATA_DIR, 'provider-health') : fileURLToPath(new URL('./.data/provider-health/', import.meta.url)));
     const probePath = path.join(dir, 'probes');
-    await modelTool(probePath, 'preflight-' + randomUUID(), config.translation, {
+    await modelTool(probePath, 'preflight-' + randomUUID(), spec, {
       prompt: 'Connectivity check. Call submit_service_check with ok=true. No explanation.',
-      input: { check: true }, tool: PROBE_TOOL, maxTokens: 256, maxRepairs: 0, timeout: 30000, fetchImpl, runtime,
+      input: { check: true }, tool: PROBE_TOOL, maxTokens: 256, maxRepairs: 0, timeout: spec.protocol === 'responses' ? 60000 : 30000, fetchImpl, runtime,
       validate: payload => {
         if (payload?.ok !== true || Object.keys(payload).length !== 1) throw new Error('服务检查未获得约定的结构化响应');
         return payload;

@@ -20,13 +20,15 @@ export function scanTerminology(rows, lexicon, { sourceVideoSha256 = '' } = {}) 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const context = rows.slice(Math.max(0, i - 2), i + 3).map(item => item.yue).join(' ');
+    const matchesContext = rule => contextExpression(rule.context).test(rule.contextScope === 'row' || rule.id === 'sp-abbreviation' ? row.yue : context);
     const candidates = activeRules(lexicon, sourceVideoSha256).filter(rule => !rule.rowIds || rule.rowIds.includes(row.id))
+      .filter(rule => !rule.fastOnly || matchesContext(rule))
       .flatMap(rule => [...row.yue.matchAll(expression(rule.pattern))].map(match => ({ rule, match })))
       .sort((a, b) => a.match.index - b.match.index || b.match[0].length - a.match[0].length);
     let end = -1;
     for (const { rule, match } of candidates) {
       if (match.index < end) continue;
-      const contextMatches = contextExpression(rule.context).test(rule.contextScope === 'row' || rule.id === 'sp-abbreviation' ? row.yue : context);
+      const contextMatches = matchesContext(rule);
       findings.push({ rowId: row.id, start: row.start, end: row.end, ruleId: rule.id, from: match[0], to: rule.canonical,
         index: match.index, contextMatches, severity: rule.severity, mode: rule.mode, status: rule.status });
       end = match.index + match[0].length;
@@ -61,9 +63,12 @@ function selectEvidence(finding, rule, ledger, sourceVideoSha256) {
     && item.supportingRecognitions.some(result => result.variant === 'slow')
     && item.supportingRecognitions.every(result => result.audioSha256 && contextExpression(rule.evidencePattern).test(result.text)));
   if (rule.mode !== 'visual') return [];
-  return ledger.filter(item => item.sourceVideoSha256 === sourceVideoSha256 && item.trust === 'user-confirmed'
+  return ledger.filter(item => item.sourceVideoSha256 === sourceVideoSha256
+    && (item.trust === 'user-confirmed' && Math.abs(item.time - finding.start) <= 25
+      || rule.documentSpecific && item.trust === 'operator-reviewed-frame'
+      && finding.start - 2 <= item.time && item.time <= finding.end + 2)
     && item.ruleIds.includes(rule.id) && item.rowIds.includes(finding.rowId)
-    && Math.abs(item.time - finding.start) <= 25 && contextExpression(rule.evidencePattern).test(item.observedText));
+    && contextExpression(rule.evidencePattern).test(item.observedText));
 }
 
 export function applyConfirmedTerminology(rows, lexicon, { evidence = [], sourceVideoSha256 = '' } = {}) {

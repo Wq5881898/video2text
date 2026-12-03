@@ -2,8 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJson, runProcess } from './pipeline.mjs';
+import { attachNanoAudioGaps, remoteNanoStageEnabled, requestTimedNano, reviewNanoSource } from './remote-nano-stage.mjs';
 import { normalizeMiniMaxUnits, captionMiniMaxUnits } from './minimax-asr.mjs';
-import { segmentSourceUnits, SOURCE_SEGMENTATION } from './source-segmentation.mjs';
+import { hardSourceBoundary, segmentSourceUnits, SOURCE_SEGMENTATION } from './source-segmentation.mjs';
 import { modelTool, digest, digestFile } from './model-client.mjs';
 import { recordedAsrRequest } from './asr-request.mjs';
 import { WORKFLOW_VERSION, generalLexicon, reviewTriggers, paragraphBatches, sourceHash, assertSourceApproved, remainingKnownTerms } from './workflow-checks.mjs';
@@ -101,17 +102,62 @@ const context = (rows, target) => {
   return { before: rows.slice(Math.max(0, first - 3), first).map(thin), after: rows.slice(last, last + 3).map(thin) };
 };
 
-export async function prepareSource(dir, config, update, { retryUnknown = false, independentVisualInventory = false, asrFetchImpl, fast = false } = {}) {
+export function segmentWorkflowSource(units, settings, lexicon) {
+  return settings.segmentationPolicy === SOURCE_SEGMENTATION
+    ? segmentSourceUnits(units, { protectedTerms: [...(lexicon.protectedTerms ?? []),
+      ...lexicon.rules.flatMap(rule => [rule.canonical, ...(rule.correctAliases ?? [])])] })
+    : captionMiniMaxUnits(units, { maxSeconds: 4.8, maxCharacters: 30 });
+}
+
+export function fastSourceProject(job, settings, duration, sourceRows, lexicon, gaps = []) {
+  const corrected = applyConfirmedTerminology(settings.remoteNano ? reviewNanoSource(sourceRows, job.sourceHash) : sourceRows, lexicon);
+  const rows = corrected.rows.map(row => ({
+    ...row,
+    sourceIssues: corrected.pending.filter(item => item.rowId === row.id && item.contextMatches)
+      .map(item => ({ text: item.from, suggestion: item.to, reason: item.reason, frameIds: [] })),
+  }));
+  return {
+    version: 2, workflowVersion: WORKFLOW_VERSION, kind: 'source-review', jobId: job.id,
+    filename: job.filename, sourceHash: job.sourceHash, duration, createdAt: job.createdAt,
+    glossary: job.glossary, settings, rows: attachNanoAudioGaps(rows, gaps), visualReview: false,
+    residualTerms: corrected.residual, wholeFilmAccepted: false,
+    models: { recognition: settings.remoteNano ? 'funasr-nano' : settings.asrModel, sourceLanguage: 'yue', translation: settings.translationModel },
+  };
+}
+
+export function stableFastSourcePrefix(chunks, job, settings, duration, lexicon) {
+  if (settings.segmentationPolicy !== SOURCE_SEGMENTATION || chunks.some(chunk => chunk?.gap)) return null;
+  const units = [];
+  for (const chunk of chunks) {
+    if (!chunk) break;
+    units.push(...chunk.units);
+  }
+  const boundary = units.findLastIndex((unit, i) => i > 0 && hardSourceBoundary(units[i - 1], unit));
+  if (boundary <= 0) return null;
+  return fastSourceProject(job, settings, duration, segmentWorkflowSource(units.slice(0, boundary), settings, lexicon), lexicon);
+}
+
+export async function prepareSource(dir, config, update, { retryUnknown = false, independentVisualInventory = false, asrFetchImpl, fast = false, onFastPrefix, onFastSourceBlocked } = {}) {
   const job = await readJson(path.join(dir, 'job.json'));
   if (job.sourceHash && await digestFile(path.join(dir, job.sourceFile)) !== job.sourceHash) throw new Error('源媒体指纹已变化，不能将新视频画面与旧识别结果混用，请新建任务');
   const cpFile = path.join(dir, 'workflow-checkpoint.json');
   const cp = await readJson(cpFile, {}), save = () => writeJson(cpFile, cp);
-  const lexicon = generalLexicon(await read('financial-error-lexicon.json'));
+  const remoteNano = fast && (cp.settings ? Boolean(cp.settings.remoteNano)
+    : Boolean(config.remoteAsr || remoteNanoStageEnabled()));
+  const directProvider = remoteNano && (cp.settings ? cp.settings.directNano : Boolean(config.remoteAsr));
+  const asr = directProvider ? config.remoteAsr : config.asr;
+  if (!asr) throw Error('Restore the original FunASR configuration to resume this job');
+  if (directProvider && (!Number.isFinite(Date.parse(asr.expiresAt)) || Date.parse(asr.expiresAt) <= Date.now())) {
+    throw Error('FunASR API key has expired');
+  }
+  const lexicon = generalLexicon(await read('financial-error-lexicon.json'), { fast });
+  const mediaThreads = remoteNano ? ['-threads', '1', '-filter_threads', '1'] : [];
   if (!cp.settings) {
-    cp.settings = { version: WORKFLOW_VERSION, ...(job.profile === 'cantones-v1' ? { segmentationPolicy: SOURCE_SEGMENTATION,evidenceReviewPolicy:EVIDENCE_REVIEW_POLICY,audioReviewPolicy:AUDIO_REVIEW_POLICY,focusedEvidencePolicy:FOCUSED_EVIDENCE_POLICY,sourceReviewMetadataPolicy:job.sourceReviewMetadataPolicy ?? LEGACY_SOURCE_REVIEW_METADATA_POLICY } : {}), asrModel: config.asr.model, asrEndpoint: config.asr.endpoint, asrKeyHash: digest(config.asr.apiKey), translationModel: config.translation.model, translationEndpoint: config.translation.baseUrl, keyHash: digest(config.translation.apiKey), lexiconVersion: lexicon.version };
+    cp.settings = { version: WORKFLOW_VERSION, ...(remoteNano ? {remoteNano:true} : {}), ...(directProvider ? {directNano:true} : {}), ...(job.profile === 'cantones-v1' ? { segmentationPolicy: SOURCE_SEGMENTATION,evidenceReviewPolicy:EVIDENCE_REVIEW_POLICY,audioReviewPolicy:AUDIO_REVIEW_POLICY,focusedEvidencePolicy:FOCUSED_EVIDENCE_POLICY,sourceReviewMetadataPolicy:job.sourceReviewMetadataPolicy ?? LEGACY_SOURCE_REVIEW_METADATA_POLICY } : {}), asrModel: asr.model, asrEndpoint: asr.endpoint, asrKeyHash: digest(asr.apiKey), translationModel: config.translation.model, translationEndpoint: config.translation.baseUrl, keyHash: digest(config.translation.apiKey), lexiconVersion: lexicon.version };
     await writeJson(path.join(dir, 'lexicon-snapshot.json'), lexicon); await save();
   }
-  if (cp.settings.version !== WORKFLOW_VERSION || cp.settings.asrModel !== config.asr.model || cp.settings.translationModel !== config.translation.model || cp.settings.asrKeyHash !== digest(config.asr.apiKey) || cp.settings.keyHash !== digest(config.translation.apiKey) || cp.settings.asrEndpoint !== config.asr.endpoint || cp.settings.translationEndpoint !== config.translation.baseUrl) throw new Error('任务使用的流程、模型、地址或Key已变化，请恢复原配置或新建任务');
+  if (cp.settings.version !== WORKFLOW_VERSION || cp.settings.asrModel !== asr.model || cp.settings.translationModel !== config.translation.model || cp.settings.asrKeyHash !== digest(asr.apiKey) || cp.settings.keyHash !== digest(config.translation.apiKey) || cp.settings.asrEndpoint !== asr.endpoint || cp.settings.translationEndpoint !== config.translation.baseUrl) throw new Error('任务使用的流程、模型、地址或Key已变化，请恢复原配置或新建任务');
+  if (remoteNano && !directProvider && !remoteNanoStageEnabled()) throw Error('Restore the original FunASR staging configuration to resume this job');
   const frozenLexicon = await readJson(path.join(dir, 'lexicon-snapshot.json'));
   if (cp.settings.segmentationPolicy && cp.settings.segmentationPolicy !== SOURCE_SEGMENTATION) throw Error('Unknown frozen source segmentation policy');
   if(cp.settings.evidenceReviewPolicy&&cp.settings.evidenceReviewPolicy!==EVIDENCE_REVIEW_POLICY)throw Error('Unknown frozen evidence-review policy');
@@ -125,26 +171,31 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
     const probe = JSON.parse(await runProcess(config.ffprobe, ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', source]));
     const duration = sourceMediaDuration(probe);
     const audio = path.join(dir, 'audio.flac');
-    await runProcess(config.ffmpeg, ['-v', 'error', '-y', '-copyts', '-start_at_zero', '-i', source, '-map', '0:a:0', '-vn', '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', '16000', '-c:a', 'flac', audio], mediaWorkTimeoutMs(duration));
+    await runProcess(config.ffmpeg, ['-v', 'error', '-y', ...mediaThreads, '-copyts', '-start_at_zero', '-i', source, '-map', '0:a:0', '-vn', '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', '16000', '-c:a', 'flac', audio], mediaWorkTimeoutMs(duration));
     const audioProbe = JSON.parse(await runProcess(config.ffprobe, ['-v', 'error', '-show_format', '-of', 'json', audio]));
     const audioDuration = Number(audioProbe.format?.duration);
     if (!Number.isFinite(audioDuration) || Math.abs(audioDuration - duration) > 0.5) throw new Error('音轨与视频时长偏差超过0.5秒，需检查媒体起始偏移');
-    const silences = await runProcess(config.ffmpeg, ['-hide_banner', '-i', audio, '-af', 'silencedetect=noise=-35dB:d=0.4', '-f', 'null', '-'], mediaWorkTimeoutMs(duration), true);
+    const silences = await runProcess(config.ffmpeg, ['-hide_banner', ...mediaThreads, '-i', audio, '-af', 'silencedetect=noise=-35dB:d=0.4', '-f', 'null', '-'], mediaWorkTimeoutMs(duration), true);
     const pauses = [...silences.matchAll(/silence_end: ([\d.]+) \| silence_duration: ([\d.]+)/gu)].map(m => Number(m[1]) - Number(m[2]) / 2);
     cp.media = { duration, audioDuration, video: probe.streams.some(s => s.codec_type === 'video'),
+      ...(fast ? { chunkSeek: 'accurate-input-v1' } : {}),
       asrUpload: 'mp3-64k-mono16k-v1', chunks: chunkPlan(audioDuration, pauses, { maxSeconds: 120, pauseWindow: 30 }) }; await save();
   }
   const duration = cp.media.duration;
   if (!cp.sourceRows) {
     const encoding = asrUploadEncoding(cp.media);
-    await update('transcribing', 'MiniMax识别音轨（粤语）', 15);
+    await update('transcribing', remoteNano ? '遠端 FunASR 單遍識別（粵語）' : 'MiniMax识别音轨（粤语）', 15);
+    const completed = Array(cp.media.chunks.length);
     const chunks = await orderedBatches(cp.media.chunks, fast ? 2 : 1, async (chunk, _index, { assertOpen }) => {
       const file = path.join(dir, `chunk-${chunk.index}.${encoding.format}`);
       try { await fs.access(file); } catch (error) {
         if (error.code !== 'ENOENT') throw error;
         // Cut from the lossless master; never accumulate offsets by concatenating
         // padded MP3 durations. The source interval remains the time authority.
-        await runProcess(config.ffmpeg, ['-v', 'error', '-nostdin', '-n', '-i', path.join(dir, 'audio.flac'), '-ss', String(chunk.offset), '-t', String(chunk.duration), ...encoding.args, file], mediaWorkTimeoutMs(duration));
+        const input = ['-i', path.join(dir, 'audio.flac')];
+        const seek = ['-ss', String(chunk.offset)];
+        const cut = cp.media.chunkSeek === 'accurate-input-v1' ? [...seek, ...input] : [...input, ...seek];
+        await runProcess(config.ffmpeg, ['-v', 'error', '-nostdin', '-n', ...mediaThreads, ...cut, '-t', String(chunk.duration), ...encoding.args, file], mediaWorkTimeoutMs(duration));
       }
       const encoded = JSON.parse(await runProcess(config.ffprobe, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file]));
       const stream = encoded.streams?.find(s => s.codec_type === 'audio');
@@ -154,14 +205,23 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
       if (bytes.length > 50 * 1024 * 1024 || chunk.duration > 500) throw new Error('音频分块超出ASR限制');
       const form = new FormData(); form.append('file', new Blob([bytes], { type: encoding.mimeType }), `chunk-${chunk.index}.${encoding.format}`); form.append('model', config.asr.model); form.append('response_format', 'verbose_json'); form.append('timestamp_level', 'word');
       assertOpen();
+      if (remoteNano) return requestTimedNano(dir, chunk, file, directProvider ? asr : undefined);
       const raw = await recordedAsrRequest(dir, `asr-${chunk.index}`, config.asr, { body: form, identity: { model: config.asr.model, language: 'yue', response_format: 'verbose_json', timestamp_level: 'word', offset: chunk.offset, duration: chunk.duration, audioSha256: digest(bytes) }, retryUnknown, fetchImpl: asrFetchImpl });
-      return normalizeMiniMaxUnits(raw, chunk.offset, chunk.duration, chunk.index);
-    }, (count, total) => update('transcribing', `MiniMax识别音轨 ${count}/${total}（粤语）`, 15 + Math.round(20 * count / total)));
-    const units = chunks.flat();
+      return { units: normalizeMiniMaxUnits(raw, chunk.offset, chunk.duration, chunk.index) };
+    }, async (count, total, index, result) => {
+      completed[index] = result;
+      if (result.gap) onFastSourceBlocked?.();
+      if (onFastPrefix && count < total && Array.from(completed.slice(0, index)).every(Boolean)) {
+        const prefix = stableFastSourcePrefix(completed, job, cp.settings, duration, frozenLexicon);
+        if (prefix) onFastPrefix(prefix);
+      }
+      await update('transcribing', `${remoteNano ? '遠端 FunASR' : 'MiniMax'}识别音轨 ${count}/${total}（粤语）`, 15 + Math.round(20 * count / total));
+    }, onFastSourceBlocked);
+    const units = chunks.flatMap(chunk => chunk.units);
+    if (remoteNano) cp.remoteNanoGaps = chunks.flatMap(chunk => chunk.gap ? [chunk.gap] : []);
     // Existing checkpoints keep their original segmentation and paid caches.
-    const rows = cp.settings.segmentationPolicy === SOURCE_SEGMENTATION
-      ? segmentSourceUnits(units, { protectedTerms: [...(frozenLexicon.protectedTerms ?? []), ...frozenLexicon.rules.flatMap(r => [r.canonical, ...(r.correctAliases ?? [])])] })
-      : captionMiniMaxUnits(units, { maxSeconds: 4.8, maxCharacters: 30 });
+    const rows = segmentWorkflowSource(units, cp.settings, frozenLexicon);
+    if (!rows.length && cp.remoteNanoGaps?.length) throw new Error('FunASR returned no timed text. Review the original audio for missing speech.');
     if (!rows.length) throw new Error('音频没有可用的带时间语音，需要检查原音');
     if (rows.some(r => r.end > duration + 0.1)) throw new Error('识别时间超出原视频');
     await writeJson(path.join(dir, 'asr-units.json'), units);
@@ -169,19 +229,7 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
   }
   if (fast) {
     await update('dictionary-checking', '套用已確認的易錯詞規則', 42);
-    const corrected = applyConfirmedTerminology(cp.sourceRows, frozenLexicon);
-    const rows = corrected.rows.map(row => ({
-      ...row,
-      sourceIssues: corrected.pending.filter(item => item.rowId === row.id && item.contextMatches)
-        .map(item => ({ text: item.from, suggestion: item.to, reason: item.reason, frameIds: [] })),
-    }));
-    return {
-      version: 2, workflowVersion: WORKFLOW_VERSION, kind: 'source-review', jobId: job.id,
-      filename: job.filename, sourceHash: job.sourceHash, duration, createdAt: job.createdAt,
-      glossary: job.glossary, settings: cp.settings, rows, visualReview: false,
-      residualTerms: corrected.residual, wholeFilmAccepted: false,
-      models: { recognition: cp.settings.asrModel, sourceLanguage: 'yue', translation: cp.settings.translationModel },
-    };
+    return fastSourceProject(job, cp.settings, duration, cp.sourceRows, frozenLexicon, cp.remoteNanoGaps ?? []);
   }
   const inventory = independentVisualInventory ? await visualInventory(dir, path.join(dir, job.sourceFile), { ...cp.media, duration }, config, update, { retryUnknown,typedEvidence }) : null;
   if (!cp.reviewedRows) {
@@ -259,7 +307,7 @@ export async function prepareSource(dir, config, update, { retryUnknown = false,
     });await save();
   }
   const project = { version: 2, workflowVersion: WORKFLOW_VERSION, kind: 'source-review', jobId: job.id, filename: job.filename, sourceHash: job.sourceHash, duration,
-    createdAt: job.createdAt, glossary: job.glossary, models: { recognition: cp.settings.asrModel, sourceLanguage: 'yue', translation: cp.settings.translationModel }, settings: cp.settings,
+    createdAt: job.createdAt, glossary: job.glossary, models: { recognition: remoteNano ? 'funasr-nano' : cp.settings.asrModel, sourceLanguage: 'yue', translation: cp.settings.translationModel }, settings: cp.settings,
     sourceApproval: null, translationSourceHash: null, rows: cp.reviewedRows, sourceIntegrity: { rawRows: cp.sourceRows.length, candidateRows: cp.reviewedRows.length },
     residualTerms: remainingKnownTerms(cp.reviewedRows, frozenLexicon), wholeFilmAccepted: false,
     ...(cp.focusedEvidence?{focusedEvidenceSummary:{policy:cp.focusedEvidence.policy,targets:cp.focusedEvidence.plan.targets.length,deferred:cp.focusedEvidence.plan.deferred.map(r=>r.rowId),humanConfirmed:false}}:{}),

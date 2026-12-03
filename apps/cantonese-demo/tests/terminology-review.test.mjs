@@ -55,9 +55,10 @@ test('unconfirmed guesses remain pending; existing correct terms are protected',
 });
 
 test('document year and coupon precision need the exact video, row and local evidence', () => {
-  const video = lexicon.documentCorrections[0].sourceVideoSha256;
+  const video = lexicon.documentCorrections.find(rule => rule.id === 'year-2018-example').sourceVideoSha256;
   const source = [row('s0032', '二零二八年嘅midterm'), row('s0069', '發行九點六利息'), row('other', '二零二八年九點六利息')];
-  const evidence = lexicon.documentCorrections.map(rule => ({ ...proof(rule.id, rule.rowIds[0], rule.evidenceText), sourceVideoSha256: video }));
+  const evidence = lexicon.documentCorrections.filter(rule => rule.sourceVideoSha256 === video)
+    .map(rule => ({ ...proof(rule.id, rule.rowIds[0], rule.evidenceText), sourceVideoSha256: video }));
   assert.equal(applyConfirmedTerminology(source, lexicon, { sourceVideoSha256: video }).rows[0].yue, source[0].yue);
   const result = applyConfirmedTerminology(source, lexicon, { sourceVideoSha256: video, evidence });
   assert.equal(result.rows[0].yue, '二零一八年嘅midterm');

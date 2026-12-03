@@ -20,7 +20,7 @@
       <label class="check"><input type="checkbox" id="visual-review" autocomplete="off"><span data-i18n="visualReview">畫面核對</span></label>
       <p class="small" id="review-mode-hint" data-i18n="fastHint">快速模式：粵語轉寫、易錯詞修正及英文翻譯。</p>
       <div class="start-row"><span id="service-state" class="subtle" role="status"></span><button id="start" class="primary" disabled data-i18n="start">產生英文字幕</button></div>
-      <p class="small" data-i18n="privacy">影片上傳至此服務處理；音軌和必要截圖會傳送至 MiniMax。</p>
+      <p class="small" data-i18n="privacy">轉寫服務會接收音軌，翻譯服務會接收文字。開啟畫面核對時，核對服務也會接收所需截圖。</p>
     </section>
     <ol class="flow"><li data-i18n="flow1">擷取音軌</li><li data-i18n="flow2">粵語轉寫</li><li data-i18n="flow3">詞庫與畫面核對</li><li data-i18n="flow4">英文翻譯與複核</li></ol>
     <section id="progress-panel" class="card" hidden aria-live="polite"><div class="progress-label"><strong id="stage"></strong><span id="percent"></span></div><progress id="progress" max="100" value="0" data-label="progressLabel"></progress>
@@ -37,5 +37,5 @@
       <button id="new-video" class="text-button" data-i18n="newVideo">處理另一部影片</button>
     </section>
     <section class="history"><label for="history" data-i18n="history">最近的影片</label><select id="history"><option value="" data-i18n="pickHistory">開啟先前的工作</option></select></section>
-  </main><footer><span>video2text / Cantonese</span><span data-i18n="service">MiniMax ASR + M3</span></footer>
+  </main><footer><span>video2text / Cantonese</span></footer>
 </body></html>

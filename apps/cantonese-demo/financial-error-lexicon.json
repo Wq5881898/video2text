@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-27.1",
+  "version": "2026-12-02.1",
   "purpose": "文字模型审定阶段的常见误识别学习词库；逐次匹配，禁止无语境全局替换。",
   "precisionPolicy": {
     "allowEvidenceBackedPrecision": true,
@@ -12,6 +12,90 @@
     "approvedExample": "本片 CoreWeave 发行票息：九点六利息可精确化为 9.625%，用户已接受。"
   },
   "rules": [
+    {
+      "id": "fast-interest-sensitive-sector", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "[适適]合(?=敏感(?:嘅|的)?板[块塊])", "context": "[适適]合敏感(?:嘅|的)?板[块塊]", "contextScope": "row",
+      "canonical": "息口", "source": "9月10日04:28粤英参考稿一致。仅修复息口敏感板块这一固定财经表达。"
+    },
+    {
+      "id": "fast-cme-fedwatch", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "\\bCME\\s+FAT\\s+WATCHER\\b", "context": "加息.{0,12}(?:[機机][會会]率|概率)",
+      "canonical": "CME FedWatch", "source": "9月10日粤英参考稿确认加息概率数据源。"
+    },
+    {
+      "id": "fast-service-ppi", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "\\bsurface\\s+P\\s*P\\s*I\\b", "context": "slow\\s+down|需求|通[脹胀]",
+      "canonical": "Service PPI", "source": "9月10日粤英参考稿一致，服务业PPI放缓。"
+    },
+    {
+      "id": "fast-bollinger-support", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "\\b(?:bull?ing\\s+jump\\s+bang|bowling\\s+jump\\s+bang|bolling\\s+jet\\s+band)\\b",
+      "context": "(?:下[便邊边面]|lower).{0,15}(?:support|支持)|(?:support|支持).{0,35}(?:下[便邊边面]|lower)",
+      "canonical": "Bollinger Band", "source": "9月10日粤英参考稿均确认布林带下方的支持位置。"
+    },
+    {
+      "id": "fast-xlks-sp500-comparison", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "(?<![A-Za-z])S\\s*M\\s*B\\s*(?:五百|500)(?![A-Za-z0-9]|\\s*(?:公司|企業|企业|股份|Corp|Inc))",
+      "context": "(?:\\bXLK\\b|X\\s+L\\s+K|科技板[块塊]).{0,75}好[过過].{0,14}S\\s*M\\s*B\\s*(?:五百|500)",
+      "canonical": "S&P 500", "source": "9月10日粤英参考稿均确认此处在比较科技板块与标普500。"
+    },
+    {
+      "id": "fast-nonfarm-payroll", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "浪翻\\s+payroll\\b|\\blong\\s+term\\s+panel\\b", "context": "公[布佈].{0,70}P\\s*P\\s*I\\b", "contextScope": "row", "canonical": "Nonfarm Payrolls",
+      "source": "9月10日粤英字幕一致，非农就业数据与PPI并列发布。"
+    },
+    {
+      "id": "fast-kevin-warsh-rate", "fastOnly": true, "category": "proper_name", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "\\bkelvin\\s+(?:watch|walsh|wash)\\b", "context": "(?:watch|walsh|wash).{0,24}(?:准[备備]|準備).{0,8}加息", "contextScope": "row", "canonical": "Kevin Warsh",
+      "source": "9月10日英文字幕；限准备加息的财经语境。"
+    },
+    {
+      "id": "fast-nyse-mcclellan-oscillator", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "\\b(?:(?:macallan|macron)\\s+ox\\s+later|(?:macaulay|macallan)\\s+oscillator)\\b", "context": "紐約交易所|纽约交易所|NYSE|(?:交易所).{0,45}(?:二万四千一百|二萬四千一百|24,?100)", "canonical": "McClellan Oscillator",
+      "source": "9月10日14:32图表证实；限纽约交易所市场宽度语境。"
+    },
+    {
+      "id": "fast-nasdaq100-nasa", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "pattern": "(?:\\bNASA|拉[实實])\\s*(?:一百|100)(?=\\s*(?:嘅)?(?:指数|指數))", "context": "under\\s*perform|support|S\\s+and\\s+P|S\\s*&\\s*P|hold.{0,12}price|波[動动]指数", "canonical": "Nasdaq 100",
+      "source": "9月10日英文字幕确认 Nasdaq 100，限指数及市场比较语境。"
+    },
+    {
+      "id": "fast-uga-gasoline", "fastOnly": true, "category": "proper_name", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "正式字幕与口播均有 UGA；只在同句出现基金全称时规范化口述字母。",
+      "pattern": "(?<![A-Za-z])U\\s+G\\s+A(?![A-Za-z])", "context": "United States\\s+gasoline", "contextScope": "row", "canonical": "UGA"
+    },
+    {
+      "id": "fast-nyse-mcclellan-volume", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "同期图表确认 NYSE Common Stock McClellan Volume Oscillator。",
+      "pattern": "\\bcolumn\\s+volume\\s+oscillator\\b", "context": "(?=.*(?:NYSE|紐約交易所|纽约交易所))(?=.*common\\s+stocks?)", "canonical": "McClellan Volume Oscillator"
+    },
+    {
+      "id": "fast-nyse-breadth-thrust", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "只在纽约交易所或 EMA 阈值语境修正指标的重复误听。",
+      "pattern": "\\bbre(?:a)?d?th\\s+first\\b", "context": "NYSE|紐約交易所|纽约交易所|(?:E\\s*M\\s*A).{0,180}(?:零[点點]四|0\\.4)", "canonical": "breadth thrust"
+    },
+    {
+      "id": "fast-consumer-staples-sector", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "准确的板块列表或 XLP 语境下修正固定板块名称。",
+      "pattern": "\\bconsumer\\s+stable\\b", "context": "\\bXLP\\b|(?=.*(?:real\\s+estate|utilities|utility))(?=.*(?:financials?|收息股|派息股|Walmart))", "canonical": "Consumer Staples"
+    },
+    {
+      "id": "fast-short-market", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "正式字幕确认：市场跌不下去或有人建议直接做空这个市场的语境里，shock 是 short 的误听。",
+      "pattern": "\\bshock(?=\\s*(?:[極极]|(?:呢|依|哩)?[個个]\\s*市))",
+      "context": "去\\s*shock\\s*(?:呢|依|哩)?[個个]\\s*市|[點点][樣样]\\s*shock\\s*[極极].{0,42}(?:市|市場|市场).{0,20}跌",
+      "contextScope": "row", "canonical": "short"
+    },
+    {
+      "id": "fast-mag-seven-tech-stocks", "fastOnly": true, "category": "term", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "正式字幕确认科技大盘股与 Nasdaq 100 资金回流语境的 Mac/Max Seven 指 Magnificent Seven。",
+      "pattern": "\\b(?:Mac|Max)\\s+(?:Seven|7)\\b", "context": "(?:technology|科技).{0,20}(?:大股|七[只隻]股)|Nasdaq\\s*(?:100|一百)", "canonical": "Magnificent Seven"
+    },
+    {
+      "id": "fast-sp-percent-pmo", "fastOnly": true, "category": "proper_name", "severity": "critical", "status": "confirmed", "mode": "context",
+      "source": "正式字幕确认 Percentage PMO Buy Signal 指标里的 SMP 是 S&P；保留原来的指数简称。",
+      "pattern": "(?<![A-Za-z])S\\s*M\\s*P(?=\\s+(?:percentage|percent|%)\\s+P\\s*M\\s*O\\s+buy\\s+signal\\b)", "context": "P\\s*M\\s*O\\s+buy\\s+signal", "contextScope": "row", "canonical": "S&P"
+    },
     {
       "id": "sp500",
       "canonical": "S&P 500",
@@ -39,7 +123,7 @@
       "id": "sp500-b-variant",
       "canonical": "S&P 500",
       "pattern": "(?<![A-Za-z])S\\s*M\\s*B\\s*(?:五百|五八|500|58)(?![A-Za-z0-9]|\\s*(?:公司|企業|企业|股份|Corp|Inc))",
-      "context": "(?:healthcare|板块|板塊|行业|行業|sector|指数|指數|股票).{0,32}(?:对|對|vs\\.?|相比|比).{0,12}S\\s*M\\s*B\\s*(?:五百|五八|500|58)|S\\s*M\\s*B\\s*(?:五百|五八|500|58).{0,3}(?:指数|指數)",
+      "context": "(?:healthcare|板块|板塊|行业|行業|sector|指数|指數|股票).{0,32}(?:对|對|vs\\.?|相比|比).{0,12}S\\s*M\\s*B\\s*(?:五百|五八|500|58)|S\\s*M\\s*B\\s*(?:五百|五八|500|58).{0,3}(?:指数|指數)|(?:perform|平方)\\s*好[过過](?:\\s*呢一[个個])?\\s*S\\s*M\\s*B\\s*(?:五百|500)",
       "contextScope": "row",
       "mode": "context",
       "status": "confirmed",
@@ -846,6 +930,20 @@
     }
   ],
   "documentCorrections": [
+    {
+      "id": "0910-wti-up-about-eight", "kind": "correction",
+      "sourceVideoSha256": "649d370637210a72c85ba982e331d3868a19d5a441480f33eb70b42fc1ab2829",
+      "fromExamples": ["百个 percent", "百嘅 percent"], "to": "8%",
+      "context": "油[价價].{0,18}升", "evidenceText": "WTI +8.30%",
+      "source": "04:46 WTI 图 +8.30%，05:46 与 06:01 是复述约 8%。仅本片。"
+    },
+    {
+      "id": "0910-xle-down-058", "kind": "correction",
+      "sourceVideoSha256": "649d370637210a72c85ba982e331d3868a19d5a441480f33eb70b42fc1ab2829",
+      "fromExamples": ["零点五百个 percent", "0.5八个 percent"], "to": "0.58%",
+      "context": "能源板[块塊].{0,12}跌", "evidenceText": "XLE -0.58%",
+      "source": "05:46 XLE 图和两份参考稿。仅本片。"
+    },
     {
       "id": "year-2018-example",
       "sourceVideoSha256": "27256df61c18e6ef90dc293c6203c1e1ff0562019b1075843012ab00fce4404b",

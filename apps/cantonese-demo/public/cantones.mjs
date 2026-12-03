@@ -59,7 +59,7 @@ function showReviewMode() {
   const full = $('visual-review').checked;
   $('review-mode-hint').textContent = t(full ? 'fullHint' : 'fastHint');
   document.querySelector('[data-i18n="flow3"]').textContent = t(full ? 'flow3' : 'dictionary-checking');
-  document.querySelector('[data-i18n="flow4"]').textContent = t(full ? 'flow4' : 'translating');
+  document.querySelector('[data-i18n="flow4"]').textContent = t(full ? 'flow4' : 'fastFlow4');
 }
 function setLocale(value) {
   state.locale = value;
@@ -221,7 +221,8 @@ $('start').onclick = async () => {
   if (!state.file || state.busy) return;
   reset(); busy(true); $('progress-panel').hidden = false; $('stage').textContent = t('preflight'); state.stage = 'preflight';
   try {
-    await api('/preflight', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    await api('/preflight', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ profile: 'cantones', visualReview: $('visual-review').checked }) });
     $('stage').textContent = t('uploading'); state.stage = 'uploading';
     const job = await upload(state.file); state.job = job.id;
     $('upload-panel').hidden = true; $('results').hidden = false;

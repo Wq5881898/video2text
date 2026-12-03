@@ -1,6 +1,6 @@
 // Scheduling only: callers retain batch boundaries, input construction and
 // within-batch review order. No pipeline opts in by default.
-export async function orderedBatches(items, concurrency, work, onComplete = async () => {}) {
+export async function orderedBatches(items, concurrency, work, onComplete = async () => {}, onFailure) {
   if (!Array.isArray(items) || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 2) throw Error('Invalid batch concurrency');
   const results = Array(items.length); let next = 0, completed = 0, failure;
   let notifications = Promise.resolve();
@@ -14,7 +14,12 @@ export async function orderedBatches(items, concurrency, work, onComplete = asyn
         const count = ++completed;
         notifications = notifications.then(() => onComplete(count, items.length, index, result));
         await notifications;
-      } catch (error) { failure ??= error; }
+      } catch (error) {
+        if (!failure) {
+          failure = error;
+          onFailure?.(error);
+        }
+      }
     }
   };
   // Drain work that already started; do not abort a paid request because a
